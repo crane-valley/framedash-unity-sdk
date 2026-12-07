@@ -142,14 +142,21 @@ namespace Framedash.Editor
             }
 
             FramedashHeatmapSettings settings = FramedashHeatmapSettings.instance;
-            string readApiKey = FramedashEditorLogic.ResolveReadApiKey(
-                settings.ReadApiKey,
-                Environment.GetEnvironmentVariable("FRAMEDASH_ANALYTICS_API_KEY"));
+            FramedashEditorLogic.RequestTarget target =
+                FramedashEditorHttpClient.ResolveTarget(settings);
+            if (target.EnvironmentKeyRefused)
+            {
+                if (settings.OverlayEnabled)
+                {
+                    FramedashEditorHttpClient.LogEnvironmentKeyRefusedOnce();
+                }
+                return;
+            }
             if (!FramedashEditorLogic.ShouldRestoreOverlayData(
                     settings.OverlayEnabled,
                     settings.ProjectId,
                     settings.SelectedMapId,
-                    readApiKey))
+                    target.ApiKey))
             {
                 return;
             }
@@ -206,8 +213,18 @@ namespace Framedash.Editor
                                 {
                                     SetData(
                                         selectedMap,
-                                        cells ?? new List<FramedashEditorLogic.HeatmapCell>(),
+                                        FramedashEditorLogic.SelectRenderableCells(
+                                            cells,
+                                            selectedMap,
+                                            cellSize,
+                                            out int droppedCells),
                                         cellSize);
+                                    if (droppedCells > 0)
+                                    {
+                                        _statsText += "  |  Dropped: " + droppedCells.ToString(
+                                            CultureInfo.InvariantCulture);
+                                        NotifyStateChanged();
+                                    }
                                 }
                                 else
                                 {

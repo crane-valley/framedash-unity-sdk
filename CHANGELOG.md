@@ -6,6 +6,194 @@ follows [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-07
+
+### Added
+
+- `TelemetrySDK.ShutdownAndDiscard()` to shut down the session, discard buffered
+  events and batches still owned by the SDK without sending or saving them
+  (requests already handed to the network may still complete), and delete the
+  offline queue file for the active endpoint and API key.
+- `TelemetrySDK.DeleteOfflineQueue(string apiKey, string? endpointUrl)` (static)
+  to delete the stored offline queue file while the SDK is uninitialized.
+- See [Handling Consent Withdrawal](README.md#handling-consent-withdrawal) in
+  the README for the contract, boundary, and usage guidance. The existing
+  `Shutdown()` method is unchanged and no overload was added.
+
+### Changed
+
+- Corrected map-load guidance: an initialized SDK instance supports worker-thread
+  timing and direct reports using its cached performance snapshot. Runtime
+  behavior is unchanged.
+- Clarified that automatic-flush payload bytes are estimated at 500 bytes per
+  event, separately from encoded transport limits. Runtime behavior is unchanged.
+- `perf_heartbeat` no longer measures the frame that crosses the 10-second
+  heartbeat boundary. That frame now only arms the sample, and the next frame
+  that does not itself cross the boundary is measured, matching the UE5 SDK.
+  Previously a frame's chance of being sampled grew with its duration, which
+  skewed heartbeat `frame_time_ms` percentiles toward long frames, and any gap
+  of 10 seconds or more (resume from background, a debugger break, a long load)
+  was reported as a 10000 ms frame. Heartbeats still fire about every 10
+  seconds; the wire format is unchanged.
+- An asynchronous flush now takes only a leading chunk of the event buffer,
+  sized from a per-event serialized-size estimate so its first serialization
+  normally fits under the payload limit (102,400 bytes by default). Previously
+  a flush serialized and gzipped the entire buffer (up to 10,000 events) on the
+  main thread before checking the payload size, then re-serialized each half
+  while splitting, all in one frame. A larger backlog now drains over
+  consecutive flushes while delivery succeeds; after a failed chunk the
+  remaining events wait for the normal flush triggers. Events restored from the
+  offline queue (at most 1,000) still leave together in one flush because their
+  disk acknowledgement is positional. The wire format and the per-request
+  server limits are unchanged.
+- Offline-queue file updates after a flush (acknowledging delivered events and
+  appending the undelivered tail) now run on a single serialized background
+  worker instead of the main thread, removing a recurring hitch for players who
+  stay offline. Updates still apply in submission order. `Shutdown` and
+  application pause finish queued updates and then write synchronously on the
+  calling thread, before taking the SDK's lifecycle lock, so a log handler that
+  calls `Track` from the worker cannot deadlock them. `FlushBlocking` leaves
+  its updates on the worker and waits for them only up to its timeout, so slow
+  storage cannot hold the main thread past the budget; when queued updates
+  cannot finish in time it returns false, and the updates still complete on
+  the worker. While two updates are pending, flushes leave events in
+  the ring buffer, so a stalled worker cannot hold an unbounded number of
+  batches. WebGL, which has no worker threads, keeps writing inline.
+  Reading the process ID for the temporary queue file can no longer throw out
+  of a write and abort the rest of shutdown persistence.
+- `TelemetrySDK.Initialize(...)` now keeps the configured offline-queue setting
+  when `enableOfflineQueue` is omitted, like its other arguments. The parameter
+  is now `bool? enableOfflineQueue = null`; passing `true` or `false` behaves as
+  before. The earlier `bool` signature remains as an overload with all five
+  arguments required, so five-argument calls, delegate conversions, and
+  assemblies compiled against an earlier version keep working unchanged. One
+  source pattern changes meaning: a call that names `enableOfflineQueue:
+  default` without passing all five arguments used to mean `false` and now
+  keeps the configured setting; pass `false` explicitly. Previously an omitted argument
+  meant `true` and overwrote the **Enable Offline Queue** Inspector toggle, so
+  a component with the toggle off that was initialized from code (for example
+  `Initialize(apiKey)` after consent) wrote unsent events to disk anyway. A
+  value passed to an earlier `Initialize` call now also stays in effect for a
+  later `Initialize` after `Shutdown()` until another value is passed.
+
+### Fixed
+
+- A send waiting to retry is now cancelled when pause, `Shutdown()`, `FlushBlocking()` or re-initialization stops it, so it no longer posts a batch those paths already saved or delivered.
+- The SDK no longer writes log lines while it holds its internal locks. A
+  warning such as "Event buffer full" was written while the event buffer was
+  locked, so a log handler that calls `Track` (from
+  `Application.logMessageReceived` or `logMessageReceivedThreaded`) could
+  deadlock against a `Track` call on another thread. Lines raised during
+  initialization, `Track`, shutdown, and pause are now written after the lock
+  is released, in their original order.
+
+- Application pause now persists events durably when the offline queue is
+  enabled. `OnApplicationPause(true)` previously started an asynchronous flush
+  that dequeued the batch into a coroutine that cannot run while the app is
+  suspended, and wrote nothing to disk, so an OS kill in the background lost
+  those events. Pause now stops any in-flight send and synchronously moves the
+  in-flight batch, retained envelopes and buffered events that are not already
+  on disk into the offline queue. When the queue file held only the in-memory
+  persisted prefix, newly written events stay in the buffer as an extension
+  of that prefix and the SDK requests a flush so they are delivered and
+  removed from disk on resume rather than waiting for the next launch (without
+  reloading from disk); if the file also holds events not in memory (such as
+  a failed send's tail or an in-flight batch), persisted events leave memory
+  and are delivered on the next launch. Events restored at startup that are
+  still waiting in the buffer stay there and are sent in the current session.
+  A send aborted at pause that had already reached the server can be resent on
+  the next launch (the same at-least-once trade-off as shutdown). With the
+  offline queue disabled, pause still starts a best-effort asynchronous
+  flush.
+- When the offline queue already holds 1,000 events (`MaxPersistedEvents`),
+  the queue head still changes only through acknowledgements and the cap never
+  trims the head. Appends now report how many events were accepted; events the
+  full queue refuses stay in memory (in retained envelopes or the ring buffer)
+  and are sent normally by later flushes, lost only if the process ends before
+  they are delivered. `FlushBlocking` now returns false when the offline queue
+  is full and keeps the undelivered events in memory for a later flush instead
+  of returning true and dropping them; a later `FlushBlocking` sends every
+  envelope held this way and returns true only when all of them arrive. A
+  batch that was already sent is written to the queue whole or not at all, so
+  a later flush resends it under its original deduplication token; after a
+  pause it may be re-batched, so a lost response can still cause a duplicate.
+- A buffer overflow that evicts events restored from the offline queue now
+  stops acknowledgements for the rest of the session instead of clearing the
+  queue. The queue keeps those events, so they may be sent again on the next
+  launch (duplicates are possible; loss is not).
+- Two processes sharing `Application.persistentDataPath` (such as ParrelSync or
+  Multiplayer Play Mode clones, or two desktop instances) could restore the
+  same queued events, and their positional acknowledgements could delete each
+  other's unsent events. The SDK now claims the queue file at initialization
+  via an in-process claim and an exclusive open of
+  `offline-queue-<hash>.bin.lock` beside it; if another instance holds it, that
+  instance runs without offline persistence and logs a warning. The exclusive
+  open keeps separate processes apart only where the runtime enforces file
+  share modes (Windows); elsewhere only instances within one process are
+  guaranteed apart. The claim is released at `Shutdown`.
+- An existing offline queue file that cannot be read due to an I/O error (such
+  as a sharing violation or access denied) is no longer deleted. It is kept for
+  the next launch, the SDK runs without offline persistence for that session (if
+  it happens at startup), and nothing is written over it. Only content that is
+  genuinely corrupt or incompatible is still discarded.
+- If the offline queue file cannot be read later in a session after it was
+  loaded successfully at startup, only that queue operation fails: nothing is
+  written to the file, the file is kept, and the next queue operation reads the
+  file again. The SDK keeps offline persistence for the rest of the session.
+- Temporary offline queue files (`<queue file>.<pid>.tmp`, where `<pid>` is
+  the writing process's ID) left behind when a process crashed or was killed
+  during a write are now cleaned up when the offline queue is loaded at
+  initialization. Previously nothing removed them. Temporary files of that
+  queue whose writing process is no longer running are deleted, as is a
+  leftover temporary file with the current process's own ID; temporary files
+  of a process that is still running are left alone.
+- The IP-literal URL used by the direct-socket fallback keeps the percent
+  escaping of the configured endpoint. Previously an escaped path or query
+  (for example `%20` or `%26`) was unescaped when the host was rewritten.
+- When `Initialize` restores a non-empty set of events from the offline queue,
+  it now requests one flush, so restored events are sent right after
+  initialization. Previously, when fewer events than the batch size (100) were
+  restored, they waited for the 30-second interval flush.
+
+### Security
+
+- The editor heatmap no longer sends an `analytics:read` key taken from the
+  `FRAMEDASH_ANALYTICS_API_KEY` environment variable to whatever API base URL
+  the project settings name. Those settings live in a per-project file that
+  anyone who can change the project can change, and the heatmap restores its
+  data without a click, so opening a project could send the environment key to
+  a host named by that file. The environment key is now sent only to the
+  default origin (`https://app.framedash.dev`) or to a base URL that itself
+  comes from the new `FRAMEDASH_API_BASE_URL` environment variable, which
+  overrides the API base URL setting when set. A key typed into the heatmap
+  settings is sent to the configured base URL as before. Origins are compared
+  on scheme, host and port. The editor request does not follow redirects
+  (`redirectLimit = 0`, unchanged), so a key is never repeated to a redirect
+  target.
+  Migration: a self-hosted setup that relied on the environment key together
+  with a base URL from the settings now sees a status message (and one log
+  warning) and no heatmap. Either type the key into the heatmap settings, or
+  set `FRAMEDASH_API_BASE_URL` to the base URL before launching the editor.
+- The editor heatmap draws at most 10,000 cells, the same cap as the Godot
+  editor. It drops a cell whose coordinates or weight are not finite, whose
+  coordinates lie outside +/-1e9 world units, or whose box is pushed outside
+  that range by the map bounds. The status line says how many cells were
+  dropped.
+- The offline queue file is checked before it is read. A file larger than the
+  largest queue the SDK can write (1,000 events at the per-field caps, about
+  99 MB) is discarded like a corrupt file instead of being read into memory,
+  and restored events get the same field clamps as newly tracked events
+  (string lengths, position, timings, memory, non-finite metrics). Queue files
+  written by earlier versions are still read.
+- A failure response body is no longer buffered whole or logged in full. Only
+  its first 2,000 bytes are kept, and the logged text is cut to 500 characters
+  with control characters replaced by spaces.
+- The direct-socket fallback is no longer used when the primary request failed
+  with a TLS or certificate error; it remains in place for the DNS and
+  connection failures it exists for. The cause is read from the
+  `UnityWebRequest` error text, so this is best effort. The fallback sends the request only
+  after negotiating TLS 1.2 or later.
+
 ## [0.1.9] - 2026-11-04
 
 ### Changed

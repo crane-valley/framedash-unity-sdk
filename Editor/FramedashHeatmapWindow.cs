@@ -24,6 +24,7 @@ namespace Framedash.Editor
         private bool _busy;
         private bool _isLive;
         private bool _hasEnvironmentReadApiKey;
+        private bool _hasEnvironmentApiBaseUrl;
         private string _status = "Configure a read key and project, then refresh maps.";
         private Vector2 _scrollPosition;
 
@@ -39,7 +40,11 @@ namespace Framedash.Editor
             {
                 _isLive = true;
                 _hasEnvironmentReadApiKey = !string.IsNullOrWhiteSpace(
-                    Environment.GetEnvironmentVariable("FRAMEDASH_ANALYTICS_API_KEY"));
+                    Environment.GetEnvironmentVariable(
+                        FramedashEditorLogic.ReadApiKeyEnvironmentVariable));
+                _hasEnvironmentApiBaseUrl = !string.IsNullOrWhiteSpace(
+                    Environment.GetEnvironmentVariable(
+                        FramedashEditorLogic.ApiBaseUrlEnvironmentVariable));
                 _settings = FramedashHeatmapSettings.instance;
                 _httpClient = new FramedashEditorHttpClient();
                 FramedashHeatmapOverlayService.StateChanged += OnOverlayStateChanged;
@@ -132,6 +137,12 @@ namespace Framedash.Editor
                     _settings.ApiBaseUrl = apiBaseUrl;
                     _settings.Persist();
                     HandleConnectionSettingsChanged();
+                }
+                if (_hasEnvironmentApiBaseUrl)
+                {
+                    EditorGUILayout.HelpBox(
+                        "FRAMEDASH_API_BASE_URL from the Unity process overrides this field.",
+                        MessageType.Info);
                 }
 
                 EditorGUI.BeginChangeCheck();
@@ -426,11 +437,15 @@ namespace Framedash.Editor
                     }
 
                     List<FramedashEditorLogic.HeatmapCell> loadedCells =
-                        cells ?? new List<FramedashEditorLogic.HeatmapCell>();
+                        FramedashEditorLogic.SelectRenderableCells(
+                            cells,
+                            selectedMap,
+                            cellSize,
+                            out int droppedCells);
                     FramedashHeatmapOverlayService.SetData(selectedMap, loadedCells, cellSize);
-                    _status = loadedCells.Count == 10000
-                        ? "Loaded 10000 cells. Results may be truncated at the API limit of 10,000 cells."
-                        : "Loaded " + loadedCells.Count + " heatmap cell(s).";
+                    _status = FramedashEditorLogic.BuildHeatmapLoadedStatus(
+                        loadedCells.Count,
+                        droppedCells);
                     Repaint();
                 }
                 catch (Exception exception)
@@ -457,7 +472,8 @@ namespace Framedash.Editor
             }
             string readApiKey = FramedashEditorLogic.ResolveReadApiKey(
                 _settings.ReadApiKey,
-                Environment.GetEnvironmentVariable("FRAMEDASH_ANALYTICS_API_KEY"));
+                Environment.GetEnvironmentVariable(
+                    FramedashEditorLogic.ReadApiKeyEnvironmentVariable));
             return !string.IsNullOrEmpty(readApiKey);
         }
 

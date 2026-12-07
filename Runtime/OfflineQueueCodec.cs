@@ -17,6 +17,34 @@ namespace Framedash
         // event, while still bounding the allocation a corrupt length prefix could request.
         private const int MaxPersistedStringBytes = 8192;
 
+        private const int MaxSessionIdLength = 64;
+        private const int MaxPlayerIdLength = 128;
+        private const int HeaderBytes = 12;
+        // A string is written as a 7-bit length prefix (two bytes cover MaxPersistedStringBytes)
+        // plus at most three UTF-8 bytes per UTF-16 code unit.
+        private const int StringPrefixBytes = 2;
+        private const int MaxUtf8BytesPerChar = 3;
+        private const int ScalarStringCount = 7;
+        private const int FixedFieldBytes = 8 + (3 * 4) + 4 + 4 + 8 + 4 + 4 + 4 + 4 + (2 * 5);
+        private const int CountPrefixBytes = 4;
+
+        // Largest event the live Track path can hand to the queue, with every scalar string
+        // counted at the widest scalar cap so the bound errs toward keeping a real queue.
+        internal const int MaxEventBytes =
+            ScalarStringCount * (StringPrefixBytes + FieldClamp.MaxEventNameLength * MaxUtf8BytesPerChar)
+            + CountPrefixBytes
+            + FieldClamp.MaxAttributes
+                * ((2 * StringPrefixBytes)
+                    + (FieldClamp.MaxAttributeKeyLength + FieldClamp.MaxAttributeValueLength)
+                        * MaxUtf8BytesPerChar)
+            + CountPrefixBytes
+            + FieldClamp.MaxMetrics
+                * (StringPrefixBytes + FieldClamp.MaxAttributeKeyLength * MaxUtf8BytesPerChar + 4)
+            + FixedFieldBytes;
+
+        internal const long MaxFileBytes =
+            HeaderBytes + (long)FilePersistence.MaxPersistedEvents * MaxEventBytes;
+
         internal static byte[] Serialize(TelemetryEvent[] events)
         {
             using (var stream = new MemoryStream())
@@ -106,24 +134,26 @@ namespace Framedash
 
         private static TelemetryEvent ReadEvent(BinaryReader reader)
         {
+            // The file is outside the SDK's control once written, and ingest rejects a whole
+            // batch for one out-of-range field, so restored fields get the live Track clamps.
             var evt = new TelemetryEvent
             {
-                EventName = ReadBoundedString(reader),
+                EventName = ReadClampedString(reader, FieldClamp.MaxEventNameLength),
                 TimestampUs = reader.ReadInt64(),
-                SessionId = ReadBoundedString(reader),
-                PlayerId = ReadBoundedString(reader),
-                PositionX = reader.ReadSingle(),
-                PositionY = reader.ReadSingle(),
-                PositionZ = reader.ReadSingle(),
-                MapId = ReadBoundedString(reader),
-                Fps = reader.ReadSingle(),
-                FrameTimeMs = reader.ReadSingle(),
-                MemoryUsedBytes = reader.ReadInt64(),
-                GpuTimeMs = reader.ReadSingle(),
+                SessionId = ReadClampedString(reader, MaxSessionIdLength),
+                PlayerId = ReadClampedString(reader, MaxPlayerIdLength),
+                PositionX = FieldClamp.SanitizeCoord(reader.ReadSingle()),
+                PositionY = FieldClamp.SanitizeCoord(reader.ReadSingle()),
+                PositionZ = FieldClamp.SanitizeCoord(reader.ReadSingle()),
+                MapId = ReadClampedString(reader, FieldClamp.MaxMapIdLength),
+                Fps = ClampFps(reader.ReadSingle()),
+                FrameTimeMs = FieldClamp.ClampTimingMs(reader.ReadSingle()),
+                MemoryUsedBytes = FieldClamp.ClampMemory(reader.ReadInt64()),
+                GpuTimeMs = FieldClamp.ClampTimingMs(reader.ReadSingle()),
                 Source = (TelemetrySource)reader.ReadInt32(),
-                BuildId = ReadBoundedString(reader),
-                Platform = ReadBoundedString(reader),
-                EngineVersion = ReadBoundedString(reader),
+                BuildId = ReadClampedString(reader, FieldClamp.MaxBuildIdLength),
+                Platform = ReadClampedString(reader, FieldClamp.MaxPlatformLength),
+                EngineVersion = ReadClampedString(reader, FieldClamp.MaxEngineVersionLength),
             };
 
             int attrCount = reader.ReadInt32();
@@ -136,9 +166,9 @@ namespace Framedash
                 evt.Attributes = new List<StringPair>(attrCount);
                 for (int i = 0; i < attrCount; i++)
                 {
-                    string key = ReadBoundedString(reader);
-                    string value = ReadBoundedString(reader);
-                    evt.Attributes.Add(new StringPair(key, value));
+                    string key = ReadClampedString(reader, FieldClamp.MaxAttributeKeyLength);
+                    string value = ReadClampedString(reader, FieldClamp.MaxAttributeValueLength);
+                    if (key.Length > 0) evt.Attributes.Add(new StringPair(key, value));
                 }
             }
 
@@ -150,17 +180,36 @@ namespace Framedash
                 evt.Metrics = new List<FloatPair>(metricCount);
                 for (int i = 0; i < metricCount; i++)
                 {
-                    string key = ReadBoundedString(reader);
+                    string key = ReadClampedString(reader, FieldClamp.MaxAttributeKeyLength);
                     float value = reader.ReadSingle();
-                    evt.Metrics.Add(new FloatPair(key, value));
+                    if (key.Length > 0 && !float.IsNaN(value) && !float.IsInfinity(value))
+                        evt.Metrics.Add(new FloatPair(key, value));
                 }
             }
 
-            evt.GameThreadMs = reader.ReadSingle();
-            evt.RenderThreadMs = reader.ReadSingle();
-            evt.CameraYaw = ReadOptionalFloat(reader);
-            evt.CameraPitch = ReadOptionalFloat(reader);
+            evt.GameThreadMs = FieldClamp.ClampTimingMs(reader.ReadSingle());
+            evt.RenderThreadMs = FieldClamp.ClampTimingMs(reader.ReadSingle());
+            evt.CameraYaw = FiniteOrNull(ReadOptionalFloat(reader));
+            evt.CameraPitch = FiniteOrNull(ReadOptionalFloat(reader));
             return evt;
+        }
+
+        private static string ReadClampedString(BinaryReader reader, int maxLength)
+        {
+            return FieldClamp.Truncate(ReadBoundedString(reader), maxLength);
+        }
+
+        private static float ClampFps(float fps)
+        {
+            if (float.IsNaN(fps) || fps < 0f) return 0f;
+            return Math.Min(fps, FieldClamp.FpsMax);
+        }
+
+        private static float? FiniteOrNull(float? value)
+        {
+            return value.HasValue && (float.IsNaN(value.Value) || float.IsInfinity(value.Value))
+                ? null
+                : value;
         }
 
         // Read a string written by BinaryWriter.Write(string) (a 7-bit-encoded UTF-8 byte

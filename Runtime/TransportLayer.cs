@@ -1,3 +1,5 @@
+#nullable enable
+
 using System;
 using System.Collections;
 using System.IO;
@@ -36,7 +38,7 @@ namespace Framedash
         {
             public RetryAction Action;
             public long StatusCode;
-            public string FailureDetail;
+            public string? FailureDetail;
         }
 
         private sealed class FallbackState
@@ -68,7 +70,7 @@ namespace Framedash
         /// the extra DNS queries -- and reused afterwards: the ingest endpoint is fixed
         /// and Cloudflare anycast DNS is stable. Null until then.
         /// </summary>
-        private EndpointAddressPlan _plan;
+        private EndpointAddressPlan? _plan;
 
         /// <summary>
         /// A RESOLUTION-FAILED passthrough (the endpoint qualifies but neither family resolved
@@ -85,10 +87,10 @@ namespace Framedash
         /// task completes and its result has been consumed (success or failure), so a
         /// FAILED resolution triggers a fresh DNS attempt on a later flush.
         /// </summary>
-        private Task<ValueTuple<string, string>> _resolveTask;
+        private Task<ValueTuple<string, string>>? _resolveTask;
 
         // Stopped nested iterators may never run their finally, so abort must retain the token.
-        private CancellationTokenSource _activeFallback;
+        private CancellationTokenSource? _activeFallback;
 
         // A reconfigured endpoint gets a new transport, isolated from the old host's stalled lookup.
         internal readonly PendingDnsResolver BlockingDnsResolver = new PendingDnsResolver(Dns.GetHostAddressesAsync);
@@ -120,10 +122,23 @@ namespace Framedash
         /// Main-thread only (set/cleared inside the coroutine, read after
         /// StopCoroutine on the same thread).
         /// </summary>
-        private UnityWebRequest _activeRequest;
+        private UnityWebRequest? _activeRequest;
 
+        // Unity may keep running a nested send iterator after its owning coroutine is stopped.
+        private volatile bool _stopped;
+        private int _sendEpoch;
+
+        internal void StopSending()
+        {
+            _stopped = true;
+            AbortInFlightRequest();
+        }
+
+        // Every caller has stopped the owning flush and taken over its batch, so a send started
+        // before the abort must not retry or report anything at its next resume point.
         public void AbortInFlightRequest()
         {
+            _sendEpoch = unchecked(_sendEpoch + 1);
 #if !UNITY_WEBGL
             CancelFallback(_activeFallback);
 #endif
@@ -150,7 +165,7 @@ namespace Framedash
             // "http://localhost.attacker.com" and leak the key in cleartext.
             if (!EndpointSecurity.IsEndpointTransportSecure(endpointUrl))
             {
-                Debug.LogError("[Framedash] Endpoint URL failed the transport-security check (must use HTTPS; HTTP is allowed only for localhost/127.0.0.1/[::1]). Telemetry is DISABLED until a secure endpoint is configured.");
+                SdkLog.Error("[Framedash] Endpoint URL failed the transport-security check (must use HTTPS; HTTP is allowed only for localhost/127.0.0.1/[::1]). Telemetry is DISABLED until a secure endpoint is configured.");
                 _disabled = true;
             }
 
@@ -169,10 +184,25 @@ namespace Framedash
         {
             // Never throw out of the SDK: tolerate a null out-param even though the only
             // in-SDK caller always passes one (writes below would otherwise NRE).
-            result ??= new DeliveryResult();
-            // Reset before any early return so the result always reflects THIS send, even
+            return SendBatch(events, result ?? new DeliveryResult(), 0, _sendEpoch);
+        }
+
+        private bool IsLive(int epoch) => !_stopped && epoch == _sendEpoch;
+
+        // Split parts report into the whole send's result as they finish, so pause or Shutdown
+        // stopping the send mid-split takes over only the events not yet delivered. A part at `offset` extends
+        // the leading count only when every event before it was delivered.
+        private static void ConfirmLeading(DeliveryResult result, int offset, int count)
+        {
+            if (result.DeliveredLeadingCount == offset) result.DeliveredLeadingCount = offset + count;
+        }
+
+        private IEnumerator SendBatch(TelemetryEvent[] events, DeliveryResult result, int offset, int epoch)
+        {
+            if (!IsLive(epoch)) yield break;
+            // Reset before any other early return so the result always reflects THIS send, even
             // if a caller reuses the instance across batches.
-            result.DeliveredLeadingCount = 0;
+            if (offset == 0) result.DeliveredLeadingCount = 0;
             if (events == null || events.Length == 0) yield break;
 
             // Fail closed: an endpoint that did not pass the security check disables the
@@ -182,7 +212,7 @@ namespace Framedash
             // construction, so stay quiet here to avoid spam.
             if (_disabled)
             {
-                result.DeliveredLeadingCount = events.Length;
+                ConfirmLeading(result, offset, events.Length);
                 yield break;
             }
 
@@ -195,15 +225,15 @@ namespace Framedash
             // so a stall/burst drain is not fragmented into many tiny requests.
             if (BatchPolicy.ExceedsWireCaps(events))
             {
-                yield return SplitAndResend(events, result);
+                yield return SplitAndResend(events, result, offset, epoch);
                 yield break;
             }
 
-            if (!TrySerializeBatch(events, result, out byte[] payload)) yield break;
+            if (!TrySerializeBatch(events, result, offset, out byte[] payload)) yield break;
 
             if (payload.Length > _maxPayloadBytes && events.Length > 1)
             {
-                yield return SplitAndResend(events, result);
+                yield return SplitAndResend(events, result, offset, epoch);
                 yield break;
             }
 
@@ -213,15 +243,16 @@ namespace Framedash
             // resends recurse into SendBatch and log their own smaller sub-batches.
             if (VerboseLogging)
             {
-                Debug.Log(TransportLog.FormatSendAttempt(events.Length, payload.Length, _endpointUrl));
+                SdkLog.Info(TransportLog.FormatSendAttempt(events.Length, payload.Length, _endpointUrl));
             }
 
-            yield return SendPayloadWithRetries(events, payload, result);
+            yield return SendPayloadWithRetries(events, payload, result, offset, epoch);
         }
 
         private static bool TrySerializeBatch(
             TelemetryEvent[] events,
             DeliveryResult result,
+            int offset,
             out byte[] payload)
         {
             try
@@ -232,8 +263,8 @@ namespace Framedash
             catch (Exception e)
             {
                 // Deterministic poison payloads must not wedge the offline queue.
-                Debug.LogError($"[Framedash] Serialization failed: {e.Message}");
-                result.DeliveredLeadingCount = events.Length;
+                ConfirmLeading(result, offset, events.Length);
+                SdkLog.Error($"[Framedash] Serialization failed: {e.Message}");
                 payload = Array.Empty<byte>();
                 return false;
             }
@@ -242,44 +273,51 @@ namespace Framedash
         private IEnumerator SendPayloadWithRetries(
             TelemetryEvent[] events,
             byte[] payload,
-            DeliveryResult result)
+            DeliveryResult result,
+            int offset,
+            int epoch)
         {
             var fallbackState = new FallbackState();
             // MaxRetries bounds primary UnityWebRequest attempts. A transport failure may
             // add one direct-socket fallback inside that attempt, never a second retry slot.
             for (int attempt = 0; attempt < _retryPolicy.MaxRetries; attempt++)
             {
+                if (!IsLive(epoch)) yield break;
                 var attemptResult = new SendAttemptResult();
                 yield return ExecuteRequestAttempt(
                     events.Length,
                     payload,
                     attempt,
                     fallbackState,
-                    attemptResult);
+                    attemptResult,
+                    epoch);
+                if (!IsLive(epoch)) yield break;
 
                 switch (attemptResult.Action)
                 {
+                    // The result is written before logging: a log handler can re-enter Shutdown(),
+                    // which reads it at once.
                     case RetryAction.Success:
+                        ConfirmLeading(result, offset, events.Length);
                         if (VerboseLogging)
-                            Debug.Log(TransportLog.FormatFlushSuccess(events.Length, attemptResult.StatusCode));
-                        result.DeliveredLeadingCount = events.Length;
+                            SdkLog.Info(TransportLog.FormatFlushSuccess(events.Length, attemptResult.StatusCode));
                         yield break;
 
                     case RetryAction.SplitBatch:
-                        yield return SplitAndResend(events, result);
+                        yield return SplitAndResend(events, result, offset, epoch);
                         yield break;
 
                     case RetryAction.Fail:
                         // Permanent failures are handled so poison events are not persisted.
-                        Debug.LogWarning($"[Framedash] Send failed permanently (HTTP {attemptResult.StatusCode}); dropping {events.Length} event(s): {attemptResult.FailureDetail}");
-                        result.DeliveredLeadingCount = events.Length;
+                        ConfirmLeading(result, offset, events.Length);
+                        SdkLog.Warning($"[Framedash] Send failed permanently (HTTP {attemptResult.StatusCode}); dropping {events.Length} event(s): {attemptResult.FailureDetail}");
                         yield break;
 
                     case RetryAction.Retry:
                         if (attempt + 1 < _retryPolicy.MaxRetries)
                         {
                             float delay = _retryPolicy.GetRetryDelaySeconds(attempt);
-                            Debug.LogWarning($"[Framedash] Retry {attempt + 1}/{_retryPolicy.MaxRetries - 1} in {delay:F1}s (HTTP {attemptResult.StatusCode})");
+                            SdkLog.Warning($"[Framedash] Retry {attempt + 1}/{_retryPolicy.MaxRetries - 1} in {delay:F1}s (HTTP {attemptResult.StatusCode})");
                             // Unscaled time keeps retries progressing while the game is paused.
                             yield return new WaitForSecondsRealtime(delay);
                         }
@@ -288,7 +326,7 @@ namespace Framedash
             }
 
             // Transient exhaustion remains undelivered so the caller persists the batch.
-            Debug.LogWarning($"[Framedash] Failed to send batch after {_retryPolicy.MaxRetries} attempts. Persisting {events.Length} event(s) for a later run.");
+            SdkLog.Warning($"[Framedash] Failed to send batch after {_retryPolicy.MaxRetries} attempts. Persisting {events.Length} event(s) for a later run.");
         }
 
         private IEnumerator ExecuteRequestAttempt(
@@ -296,31 +334,37 @@ namespace Framedash
             byte[] payload,
             int attempt,
             FallbackState fallbackState,
-            SendAttemptResult result)
+            SendAttemptResult result,
+            int epoch)
         {
+            if (!IsLive(epoch)) yield break;
             var request = new UnityWebRequest(_endpointUrl, "POST");
             _activeRequest = request;
             try
             {
                 ConfigureRequest(request, payload);
                 yield return request.SendWebRequest();
+                // The abort that ended this send has already disposed the request.
+                if (!IsLive(epoch)) yield break;
 
                 long responseCode = request.responseCode;
                 bool usedFallback = false;
 #if !UNITY_WEBGL
-                if (responseCode == 0)
+                if (RetryPolicy.ShouldUseDirectSocketFallback(responseCode, request.error))
                 {
                     if (!fallbackState.PlanResolveAttempted)
                     {
                         fallbackState.PlanResolveAttempted = true;
-                        yield return EnsureDeliveryPlan();
+                        yield return EnsureDeliveryPlan(epoch);
+                        if (!IsLive(epoch)) yield break;
                     }
                     if (_plan != null && !_plan.IsPassthrough)
                     {
                         if (VerboseLogging)
-                            Debug.Log($"[Framedash] Transport-level failure on primary connect; direct-socket fallback to {_plan.AttemptUrls[fallbackState.FamilyIndex]}");
+                            SdkLog.Info($"[Framedash] Transport-level failure on primary connect; direct-socket fallback to {_plan.AttemptUrls[fallbackState.FamilyIndex]}");
                         var fallback = new FallbackResult();
-                        yield return SendViaDirectSocket(payload, fallbackState.FamilyIndex, fallback);
+                        yield return SendViaDirectSocket(_plan, payload, fallbackState.FamilyIndex, fallback, epoch);
+                        if (!IsLive(epoch)) yield break;
                         responseCode = fallback.StatusCode;
                         usedFallback = true;
                         if (responseCode == 0)
@@ -339,21 +383,26 @@ namespace Framedash
                 {
                     result.FailureDetail = usedFallback
                         ? "(direct-socket fallback; no response body captured)"
-                        : request.downloadHandler.text;
+                        : TransportLog.FormatResponseBody(
+                            ((BoundedDownloadHandler)request.downloadHandler).CapturedText);
                 }
             }
             finally
             {
-                // A stopped parent coroutine can release the same request through AbortInFlightRequest.
-                _activeRequest = null;
-                request.Dispose();
+                // An abort releases and disposes the tracked request itself, and a newer send may
+                // already be tracked by the time a stopped attempt gets here.
+                if (ReferenceEquals(_activeRequest, request))
+                {
+                    _activeRequest = null;
+                    request.Dispose();
+                }
             }
         }
 
         private void ConfigureRequest(UnityWebRequest request, byte[] payload)
         {
             request.uploadHandler = new UploadHandlerRaw(payload);
-            request.downloadHandler = new DownloadHandlerBuffer();
+            request.downloadHandler = new BoundedDownloadHandler(TransportLog.MaxCapturedBodyBytes);
             request.timeout = RequestTimeoutSeconds;
             request.redirectLimit = 0;
             request.SetRequestHeader("Content-Type", "application/x-protobuf");
@@ -362,7 +411,7 @@ namespace Framedash
             request.SetRequestHeader("X-SDK-Version", _sdkVersion);
         }
 
-        private IEnumerator SplitAndResend(TelemetryEvent[] events, DeliveryResult result)
+        private IEnumerator SplitAndResend(TelemetryEvent[] events, DeliveryResult result, int offset, int epoch)
         {
             int mid = events.Length / 2;
             var firstHalf = new TelemetryEvent[mid];
@@ -370,19 +419,12 @@ namespace Framedash
             Array.Copy(events, 0, firstHalf, 0, mid);
             Array.Copy(events, mid, secondHalf, 0, events.Length - mid);
 
-            var firstResult = new DeliveryResult();
-            yield return SendBatch(firstHalf, firstResult);
-            var secondResult = new DeliveryResult();
-            yield return SendBatch(secondHalf, secondResult);
-
-            // "Leading delivered" is contiguous from the front, so the second half only
-            // extends it when the first half was delivered in full. If the first half is
-            // partial, the leading count stops there and the caller persists everything
-            // from that boundary on -- any events the second half did deliver may be
+            yield return SendBatch(firstHalf, result, offset, epoch);
+            if (!IsLive(epoch)) yield break;
+            // If the first half is partial, the leading count stops there and the caller persists
+            // everything from that boundary on -- any events the second half did deliver may be
             // re-sent next run, a rare duplicate we accept so an event is never lost.
-            result.DeliveredLeadingCount = firstResult.DeliveredLeadingCount == firstHalf.Length
-                ? firstHalf.Length + secondResult.DeliveredLeadingCount
-                : firstResult.DeliveredLeadingCount;
+            yield return SendBatch(secondHalf, result, offset + mid, epoch);
         }
 
 #if !UNITY_WEBGL
@@ -390,8 +432,9 @@ namespace Framedash
         // frame with a hard cap), so a slow/cold DNS lookup never blocks the main thread. A
         // resolution failure/timeout yields a passthrough plan that is NOT cached as final, so
         // a transient DNS failure does not permanently disable the fallback.
-        private IEnumerator EnsureDeliveryPlan()
+        private IEnumerator EnsureDeliveryPlan(int epoch)
         {
+            if (!IsLive(epoch)) yield break;
             if (_planCacheFinal && _plan != null) yield break;
 
             if (!EndpointAddressPlanner.ShouldForceAddressFamily(_endpointUrl))
@@ -418,7 +461,7 @@ namespace Framedash
                 }
                 catch (Exception e)
                 {
-                    Debug.LogWarning($"[Framedash] DNS resolve dispatch failed: {e.Message}");
+                    SdkLog.Warning($"[Framedash] DNS resolve dispatch failed: {e.Message}");
                     _plan = EndpointAddressPlanner.Build(_endpointUrl, null, null);
                     yield break;
                 }
@@ -429,6 +472,7 @@ namespace Framedash
             while (!resolveTask.IsCompleted && elapsed.Elapsed.TotalSeconds < ResolveTimeoutSeconds)
             {
                 yield return null;
+                if (!IsLive(epoch)) yield break;
             }
 
             string ipv4 = string.Empty, ipv6 = string.Empty;
@@ -482,28 +526,30 @@ namespace Framedash
         // with a hard bound so a wedged socket can never stall the flush beyond the
         // same 10s budget the primary path has. result.StatusCode is 0 for any
         // transport-level failure, mirroring UnityWebRequest.responseCode.
-        private IEnumerator SendViaDirectSocket(byte[] payload, int familyIndex, FallbackResult result)
+        private IEnumerator SendViaDirectSocket(EndpointAddressPlan plan, byte[] payload, int familyIndex, FallbackResult result,
+            int epoch)
         {
+            if (!IsLive(epoch)) yield break;
             result.StatusCode = 0;
 
             Task<long> sendTask;
-            CancellationTokenSource abandonSource = null;
+            CancellationTokenSource? abandonSource = null;
             try
             {
-                string attemptUrl = _plan.AttemptUrls[familyIndex];
+                string attemptUrl = plan.AttemptUrls[familyIndex];
                 var uri = new Uri(attemptUrl);
                 byte[] head = RawHttpMessage.BuildPostHead(
-                    uri.PathAndQuery, _plan.HostHeader, _apiKey, _sdkVersion, payload.Length);
+                    uri.PathAndQuery, plan.HostHeader, _apiKey, _sdkVersion, payload.Length);
                 abandonSource = new CancellationTokenSource();
                 _activeFallback = abandonSource;
                 sendTask = DirectSocketSender.PostAsync(
-                    attemptUrl, _plan.CommonName, head, payload, RequestTimeoutSeconds,
+                    attemptUrl, plan.CommonName, head, payload, RequestTimeoutSeconds,
                     abandonSource.Token);
             }
             catch (Exception e)
             {
                 CancelFallback(abandonSource);
-                Debug.LogWarning($"[Framedash] Direct-socket fallback dispatch failed: {e.Message}");
+                SdkLog.Warning($"[Framedash] Direct-socket fallback dispatch failed: {e.Message}");
                 yield break;
             }
 
@@ -517,6 +563,7 @@ namespace Framedash
                 while (!sendTask.IsCompleted && elapsed.Elapsed.TotalSeconds < RequestTimeoutSeconds + 2)
                 {
                     yield return null;
+                    if (!IsLive(epoch)) yield break;
                 }
 
                 if (sendTask.Status == TaskStatus.RanToCompletion)
@@ -530,7 +577,7 @@ namespace Framedash
             }
         }
 
-        private void CancelFallback(CancellationTokenSource source)
+        private void CancelFallback(CancellationTokenSource? source)
         {
             if (source == null) return;
             if (ReferenceEquals(_activeFallback, source)) _activeFallback = null;
@@ -549,6 +596,40 @@ namespace Framedash
                     gzip.Write(data, 0, data.Length);
                 }
                 return output.ToArray();
+            }
+        }
+
+        // DownloadHandlerBuffer keeps the whole response in memory. Only the start of a failure
+        // body is ever logged, so this keeps that prefix and discards the rest as it arrives.
+        // Returning false would abort the request; whether responseCode survives an abort is
+        // not verified, and the retry classification depends on it.
+        private sealed class BoundedDownloadHandler : DownloadHandlerScript
+        {
+            private const int ReceiveBufferBytes = 4096;
+
+            private readonly byte[] _captured;
+            private int _length;
+
+            public BoundedDownloadHandler(int maxBytes) : base(new byte[ReceiveBufferBytes])
+            {
+                _captured = new byte[maxBytes];
+            }
+
+            public string CapturedText =>
+                _length == 0 ? "" : System.Text.Encoding.UTF8.GetString(_captured, 0, _length);
+
+            protected override bool ReceiveData(byte[] data, int dataLength)
+            {
+                if (data != null && dataLength > 0)
+                {
+                    int copy = Math.Min(dataLength, _captured.Length - _length);
+                    if (copy > 0)
+                    {
+                        Buffer.BlockCopy(data, 0, _captured, _length, copy);
+                        _length += copy;
+                    }
+                }
+                return true;
             }
         }
     }

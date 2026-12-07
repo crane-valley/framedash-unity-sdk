@@ -62,23 +62,6 @@ namespace Framedash
                 || CountDecodedEntries(events) > MaxDecodedEntries;
         }
 
-        // Rough per-event byte estimate for the FIXED-SIZE parts only (numeric fields,
-        // position, timestamp, protobuf framing) of the blocking serialize-size split.
-        // Per-event STRING fields (event name, ids, platform, engine version) are counted
-        // by their actual lengths below -- legal values (128-char ids etc.) can add ~2KB
-        // UTF-8 per event, far beyond any flat base. Deliberately generous so the estimate
-        // is not an undercount that lets an oversized chunk through. Mirrors the Godot SDK.
-        private const int EventBaseByteEstimate = 256;
-        private const int MapEntryOverheadBytes = 8;
-        private const int MetricEntryByteEstimate = 16;
-        // Multiplier converting UTF-16 char counts (string.Length) to a conservative UTF-8
-        // byte estimate: protobuf serializes strings as UTF-8, where a BMP char is up to 3
-        // bytes. A supplementary char is 2 UTF-16 units encoding to 4 UTF-8 bytes (2 bytes
-        // per unit), so x3 covers it too. Without this a CJK/non-ASCII attribute value could
-        // be ~3x the estimate, letting a multi-MiB chunk slip under the blocking cap and
-        // defeat the timeout bound. Mirrored across the Godot/UE5 SDKs.
-        private const int Utf8BytesPerCharEstimate = 3;
-
         /// <summary>
         /// Max estimated UNCOMPRESSED bytes a single blocking serialize+gzip may process
         /// before the batch is split. serialize+gzip is uninterruptible, so this bounds one
@@ -102,43 +85,10 @@ namespace Framedash
             long total = 0;
             for (int i = 0; i < events.Length; i++)
             {
-                total += EventBaseByteEstimate;
-                // ALL per-event string fields of TelemetryEvent at their actual lengths
-                // (x3 UTF-8): omitting them would let 128-char ids / CJK names add multiple
-                // unestimated KB per event and defeat the chunk bound.
-                total += (StringLength(events[i].EventName)
-                    + StringLength(events[i].SessionId)
-                    + StringLength(events[i].PlayerId)
-                    + StringLength(events[i].MapId)
-                    + StringLength(events[i].BuildId)
-                    + StringLength(events[i].Platform)
-                    + StringLength(events[i].EngineVersion)) * (long)Utf8BytesPerCharEstimate;
-                var attributes = events[i].Attributes;
-                var metrics = events[i].Metrics;
-                if (attributes != null)
-                {
-                    for (int a = 0; a < attributes.Count; a++)
-                    {
-                        string key = attributes[a].Key;
-                        string value = attributes[a].Value;
-                        total += ((key != null ? key.Length : 0)
-                            + (value != null ? value.Length : 0)) * Utf8BytesPerCharEstimate
-                            + MapEntryOverheadBytes;
-                    }
-                }
-                if (metrics != null)
-                {
-                    for (int m = 0; m < metrics.Count; m++)
-                    {
-                        string key = metrics[m].Key;
-                        total += (key != null ? key.Length : 0) * Utf8BytesPerCharEstimate + MetricEntryByteEstimate;
-                    }
-                }
+                total += FlushChunkPolicy.EstimateEventBytes(events[i]);
             }
             return total;
         }
-
-        private static int StringLength(string value) => value != null ? value.Length : 0;
 
         /// <summary>
         /// A single event is never split here: it cannot be broken down further, and one
@@ -166,12 +116,23 @@ namespace Framedash
         /// </summary>
         public static TelemetryEvent[][] BuildBlockingEnvelopes(TelemetryEvent[]? buffered, TelemetryEvent[]? inFlight)
         {
-            bool haveBuffered = buffered != null && buffered.Length > 0;
-            bool haveInFlight = inFlight != null && inFlight.Length > 0;
-            if (haveBuffered && haveInFlight) return new[] { buffered!, inFlight! };
-            if (haveBuffered) return new[] { buffered! };
-            if (haveInFlight) return new[] { inFlight! };
-            return System.Array.Empty<TelemetryEvent[]>();
+            return BuildBlockingEnvelopes(buffered, inFlight, null);
+        }
+
+        public static TelemetryEvent[][] BuildBlockingEnvelopes(TelemetryEvent[]? buffered, TelemetryEvent[]? inFlight,
+            System.Collections.Generic.IReadOnlyList<TelemetryEvent[]>? unpersisted)
+        {
+            var envelopes = new System.Collections.Generic.List<TelemetryEvent[]>();
+            if (buffered != null && buffered.Length > 0) envelopes.Add(buffered);
+            if (inFlight != null && inFlight.Length > 0) envelopes.Add(inFlight);
+            if (unpersisted != null)
+            {
+                foreach (TelemetryEvent[] envelope in unpersisted)
+                {
+                    if (envelope != null && envelope.Length > 0) envelopes.Add(envelope);
+                }
+            }
+            return envelopes.ToArray();
         }
     }
 }

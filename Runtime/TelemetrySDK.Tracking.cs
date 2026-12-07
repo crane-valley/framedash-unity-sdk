@@ -15,24 +15,25 @@ namespace Framedash
         {
             try
             {
+                using (SdkLog.Hold())
                 lock (_lifecycleGate)
                 {
                     if (!_initialized)
                     {
-                        Debug.LogWarning("[Framedash] SDK not initialized. Call Initialize() first.");
+                        SdkLog.Warning("[Framedash] SDK not initialized. Call Initialize() first.");
                         return;
                     }
 
                     if (string.IsNullOrWhiteSpace(eventName))
                     {
-                        Debug.LogWarning("[Framedash] eventName must not be null, empty, or whitespace. Event dropped.");
+                        SdkLog.Warning("[Framedash] eventName must not be null, empty, or whitespace. Event dropped.");
                         return;
                     }
 
                     if (!_warnedEmptyPlayerId && string.IsNullOrEmpty(_session.PlayerId))
                     {
                         _warnedEmptyPlayerId = true;
-                        Debug.LogWarning("[Framedash] No player_id set. Events will be sent as anonymous. Call SetPlayerId() to associate events with a player.");
+                        SdkLog.Warning("[Framedash] No player_id set. Events will be sent as anonymous. Call SetPlayerId() to associate events with a player.");
                     }
 
                     // Normalize event name first so sampling and the wire-side event use the
@@ -76,7 +77,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] Track() failed: {e}");
+                SdkLog.Error($"[Framedash] Track() failed: {e}");
             }
         }
 
@@ -113,7 +114,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] TrackAutomated({eventName}) failed: {e}");
+                SdkLog.Error($"[Framedash] TrackAutomated({eventName}) failed: {e}");
             }
         }
 
@@ -213,7 +214,7 @@ namespace Framedash
         {
             if (!_initialized)
             {
-                Debug.LogWarning("[Framedash] SDK not initialized. Call Initialize() first.");
+                SdkLog.Warning("[Framedash] SDK not initialized. Call Initialize() first.");
                 return;
             }
             _session.SetPlayerId(playerId);
@@ -246,7 +247,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] ReportIoSample() failed: {e}");
+                SdkLog.Error($"[Framedash] ReportIoSample() failed: {e}");
             }
         }
 
@@ -257,19 +258,6 @@ namespace Framedash
             => (double)System.Diagnostics.Stopwatch.GetTimestamp()
                 / System.Diagnostics.Stopwatch.Frequency;
 
-        /// <summary>
-        /// Begin timing a map/level load. Records <paramref name="mapName"/> and a
-        /// monotonic start timestamp; call <see cref="EndMapLoad"/> when loading
-        /// completes to emit a <c>map_load</c> event whose <c>map_id</c> is deliberately
-        /// EMPTY (keeping it out of the spatial heatmap grid and the activation gate); the
-        /// map name rides <c>attributes["map_name"]</c> and the elapsed time rides the
-        /// <c>metrics["load_time_ms"]</c> metric. The clock is
-        /// wall-time monotonic (time-scale / pause safe). Calling BeginMapLoad again
-        /// before EndMapLoad REPLACES the pending measurement (the earlier one is
-        /// discarded). Main-thread only (pairs with <see cref="EndMapLoad"/>, whose event
-        /// emission reads main-thread-only Unity APIs). Never throws. No-op if the SDK is
-        /// not initialized.
-        /// </summary>
         public void BeginMapLoad(string mapName)
         {
             try
@@ -279,14 +267,10 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] BeginMapLoad() failed: {e}");
+                SdkLog.Error($"[Framedash] BeginMapLoad() failed: {e}");
             }
         }
 
-        /// <summary>
-        /// The Track path reads main-thread-only Unity Time and Profiler APIs. A worker-thread
-        /// loader completion must return to the main thread or its event is dropped fail-safe.
-        /// </summary>
         public void EndMapLoad()
         {
             try
@@ -298,14 +282,10 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] EndMapLoad() failed: {e}");
+                SdkLog.Error($"[Framedash] EndMapLoad() failed: {e}");
             }
         }
 
-        /// <summary>
-        /// This uses the same main-thread-only Track path as EndMapLoad; worker-thread loaders
-        /// must dispatch their report back to the main thread.
-        /// </summary>
         public void ReportMapLoad(string mapName, double loadTimeMs)
         {
             try
@@ -316,7 +296,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] ReportMapLoad() failed: {e}");
+                SdkLog.Error($"[Framedash] ReportMapLoad() failed: {e}");
             }
         }
 
@@ -360,7 +340,7 @@ namespace Framedash
             {
                 if (!_initialized)
                 {
-                    Debug.LogWarning("[Framedash] SDK not initialized. Call Initialize() before BeginAutomatedSession().");
+                    SdkLog.Warning("[Framedash] SDK not initialized. Call Initialize() before BeginAutomatedSession().");
                     return;
                 }
                 bool hasBuildId = !string.IsNullOrEmpty(buildId);
@@ -384,7 +364,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] BeginAutomatedSession() failed: {e}");
+                SdkLog.Error($"[Framedash] BeginAutomatedSession() failed: {e}");
             }
         }
 
@@ -409,7 +389,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] BeginAutomatedSessionFromEnvironment() failed: {e}");
+                SdkLog.Error($"[Framedash] BeginAutomatedSessionFromEnvironment() failed: {e}");
             }
         }
 
@@ -434,7 +414,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] EndAutomatedSession() failed: {e}");
+                SdkLog.Error($"[Framedash] EndAutomatedSession() failed: {e}");
             }
         }
 
@@ -442,7 +422,7 @@ namespace Framedash
         {
             if (!_initialized)
             {
-                Debug.LogWarning("[Framedash] SDK not initialized. Call Initialize() first.");
+                SdkLog.Warning("[Framedash] SDK not initialized. Call Initialize() first.");
                 return;
             }
             _samplingPolicy.SetEventRate(FieldClamp.TruncateEventName(eventName), rate);

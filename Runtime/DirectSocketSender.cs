@@ -12,6 +12,7 @@ using System;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -106,6 +107,8 @@ namespace Framedash
                         using (var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false))
                         {
                             ssl.AuthenticateAsClient(commonName);
+                            // Keep system protocol negotiation, including TLS 1.3, but never write a key over legacy TLS.
+                            if ((int)ssl.SslProtocol < (int)SslProtocols.Tls12) return 0;
                             // Last no-side-effect gate: past the write below the
                             // request may reach the server, so a later abandon is the
                             // accepted in-flight race, not a duplicate-fire bug.
