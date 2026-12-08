@@ -20,7 +20,7 @@ Add via Unity Package Manager using the git URL:
 https://github.com/crane-valley/framedash-unity-sdk.git
 ```
 
-To pin a release, append a tag, e.g. `https://github.com/crane-valley/framedash-unity-sdk.git#v0.1.9`.
+To pin a release, append a tag, e.g. `https://github.com/crane-valley/framedash-unity-sdk.git#v0.1.10`.
 
 > **Test sources are intentionally excluded from this public distribution.** The private monorepo keeps the engine-free NextUnit harness under `Tests/` for SDK development. It is omitted from the UPM git package because Unity would import those C# files without the NextUnit NuGet dependency, leaving the NextUnit APIs unresolved. There is no `Tests/` folder in the package installed through the git URL.
 
@@ -60,7 +60,10 @@ See `Samples~/InEditorQuickstart/README.md` for the full walkthrough.
 Open **Window > Framedash Heatmap** to inspect aggregated cloud telemetry directly
 in the SceneView without entering Play mode. Configure a Read API Key with the
 `analytics:read` scope and the Project ID, refresh the map list, select a map, then
-click **Fetch** and enable the overlay.
+click **Fetch** and enable the overlay. If the key comes from
+`FRAMEDASH_ANALYTICS_API_KEY`, the editor uses it only with the default origin or
+with a base URL supplied by `FRAMEDASH_API_BASE_URL`. To use a self-hosted API,
+set that environment variable before launching Unity or enter the key in the heatmap window.
 
 The editor requests XYZ aggregation automatically. Cells with a measured `z`
 coordinate render as translucent voxels centered on that recorded height; an older
@@ -117,7 +120,9 @@ The SDK requests a flush at 100 buffered events, after 30 seconds, or when its
 payload estimate reaches 102,400 bytes. The estimate is a fixed 500 bytes per
 event; it does not measure attribute text, encoded Protobuf, or gzip bytes.
 With the defaults, the 100-event trigger fires before the size estimate reaches
-its limit.
+its limit. For example, 80 attribute-heavy events still count as 40,000 estimated
+bytes even when their encoded payload is larger than 100 KiB. Transport separately
+splits oversized serialized requests to respect its payload limit.
 
 ## Performance Collection
 
@@ -234,9 +239,10 @@ does not distort the measurement. Calling `BeginMapLoad` again before `EndMapLoa
 replaces the pending measurement; `EndMapLoad` with no pending `BeginMapLoad` is a
 no-op. A NaN/Infinity/negative `ReportMapLoad` time is dropped (not clamped). All
 three methods never throw and are no-ops before `Initialize()`. Initialize and
-obtain the SDK instance on Unity's main thread, then pass it to worker loaders.
-`BeginMapLoad`, `EndMapLoad`, and `ReportMapLoad` support worker calls. The shared
-timer holds one pending measurement; overlapping loaders should measure their
+obtain the SDK instance on Unity's main thread, then pass that instance to worker
+loaders. `BeginMapLoad`, `EndMapLoad`, and `ReportMapLoad` support worker calls;
+events use the latest performance snapshot collected on the main thread. The
+timer holds one pending measurement, so overlapping loaders should measure their
 own durations and call `ReportMapLoad` separately.
 
 ## Field Limits
@@ -421,15 +427,17 @@ bool delivered = TelemetrySDK.Instance.FlushBlocking(timeoutMs: 2000);
   format and headers as the normal transport, and honors the same endpoint
   transport-security check (HTTPS, or HTTP only for loopback).
 - It never throws and never blocks meaningfully past the budget.
-- It loses nothing on failure or timeout. With the offline queue enabled the
-  undelivered events are written to the on-disk queue, which is loaded at SDK
-  initialization -- so their delivery resumes on the next run (the current run's
-  periodic flush does not re-read the disk queue). With the queue disabled the
-  undelivered events stay in at most two independent retained envelopes and the
-  current run's periodic flush retries them. New events remain in the bounded
-  producer ring; a blocking retry returns `false` if those events must wait for
-  a retained slot. Sustained producer overflow still follows the ring's existing
-  drop-oldest policy.
+- It loses nothing on failure or timeout. With the offline queue enabled
+  the undelivered events are written to the on-disk queue, which is loaded at
+  SDK initialization -- so their delivery resumes on the next run (the
+  current run's periodic flush does not re-read the disk queue). When the
+  offline queue is full, undelivered events stay in memory for a later flush
+  and `FlushBlocking` returns `false`. With the queue disabled the
+  undelivered events stay in at most two independent retained envelopes and
+  the current run's periodic flush retries them. New events remain in the
+  bounded producer ring; a blocking retry returns `false` if those events
+  must wait for a retained slot. Sustained producer overflow still follows
+  the ring's existing drop-oldest policy.
 - If a disk append fails, its fresh tail stays in the corresponding retained
   envelope without evicting concurrent producers. The current process retries it,
   and shutdown tries to persist retained tails again. Restored events already on
@@ -451,16 +459,35 @@ bool delivered = TelemetrySDK.Instance.FlushBlocking(timeoutMs: 2000);
 
 ## Offline Queue
 
-Telemetry that cannot be delivered is not lost. When a batch still fails after
-its retries, or when events are still buffered as the app shuts down, the SDK
-writes them to a small file under `Application.persistentDataPath` and resends
-them on the next run.
+Telemetry that cannot be delivered right away is written to disk so it
+survives a restart. When a batch still fails after its retries, or when events
+are still buffered as the app shuts down, the SDK writes them to a small file
+under `Application.persistentDataPath` and resends them on the next run. Once
+the queue holds 1,000 events, further events stay in memory only and are lost
+if the process exits before they are sent.
 
 - Enabled by default. Toggle it with the **Enable Offline Queue** inspector
   field on the `[Framedash]` component, or, for code-only setups, pass
   `enableOfflineQueue: false` to `TelemetrySDK.Initialize(...)`.
-- The on-disk queue is capped at 1,000 events; once full, the oldest are dropped
-  first. The file is rewritten atomically, so a crash never corrupts it.
+- The on-disk queue is capped at 1,000 events; the queue head is never trimmed.
+  Events the full queue refuses stay in memory and are sent by later flushes,
+  lost only if the process ends before delivery. The file is rewritten
+  atomically, so a crash never corrupts it.
+- Application pause (`OnApplicationPause(true)`) writes buffered events to disk
+  before suspension. If the queue held only the in-memory persisted prefix, the
+  new events stay in memory and flush immediately upon resume; otherwise they
+  are delivered on the next launch. Nothing is reloaded from disk on resume.
+- Only one instance may write a given queue file. The SDK acquires an in-process
+  claim and lock file (`offline-queue-<hash>.bin.lock`) at initialization; a
+  contending instance runs without offline persistence and logs a warning.
+  Separate processes are kept apart only where the runtime enforces file share
+  modes (Windows); elsewhere only instances within one process are guaranteed
+  apart. The claim is released at `Shutdown`.
+- An existing queue file that cannot be read due to an I/O error (such as a
+  sharing violation or access denied) is kept untouched for the next launch
+  rather than deleted, and nothing is written over it. If the error occurs at
+  startup, the SDK runs without offline persistence for that session. Only
+  genuinely corrupt or incompatible files are discarded.
 - The queue file is partitioned by the ingest configuration (endpoint + API
   key), so moving the same install between local/staging/prod -- or rotating
   keys -- never resends one project's events to another.
@@ -469,9 +496,10 @@ them on the next run.
   queuing a payload that could never succeed.
 - Restored events are sent before new ones. Once the server confirms delivery
   they are removed from disk; only genuinely undelivered events are kept. An
-  acknowledged event is never resent, and an undelivered one is never lost
-  (a rare duplicate is only possible if a single oversized batch is split and
-  delivered in part).
+  acknowledged event is never resent, and an undelivered event on disk is
+  never lost (a rare duplicate is only possible if a single oversized batch is
+  split and delivered in part). Events the full queue refused are held only in
+  memory and are lost if the process exits before they are sent.
 - Turn the flag off for a pure in-memory buffer with no disk writes (events
   buffered at shutdown are then dropped, as before).
 
@@ -480,11 +508,158 @@ moment the process is force-killed is not captured (the same limitation as any
 in-flight HTTP request). The queue covers the common cases -- retry exhaustion
 and graceful shutdown.
 
+## Collecting Only After Consent
+
+The SDK collects nothing until it is initialized, so a game that needs the
+player's consent first initializes it after the player has agreed:
+
+- Do not set an **API Key** on a `TelemetrySDK` component in a scene. A
+  component with a key in the Inspector initializes itself in `Start()`; one
+  without a key does not, and the `FRAMEDASH_API_KEY` environment variable is
+  not read until `Initialize()` is called.
+- Call `TelemetrySDK.Initialize(apiKey)` once the player has consented.
+
+Until then there is no session, the offline queue file is not read, and no
+request is made. Calls made before that drop their input (`Track()` logs a
+warning).
+
+To stop collection, discard buffered data, or delete the offline queue file
+after initialization, see [Handling Consent Withdrawal](#handling-consent-withdrawal).
+
+## Handling Consent Withdrawal
+
+If a player withdraws consent while the game is running, call
+`ShutdownAndDiscard()` to end the session and delete local telemetry:
+
+```csharp
+// Store the player's consent choice in game settings:
+SaveConsentChoice(consentGranted: false);
+
+bool queueDeleted = TelemetrySDK.Instance.ShutdownAndDiscard();
+if (TelemetrySDK.Instance.IsInitialized)
+{
+    // The call was refused (for example called off the main thread, or a discard
+    // is already running). The session keeps running; resolve the condition and
+    // call again from the main thread.
+}
+else if (!queueDeleted)
+{
+    // The SDK is not running and the stored queue may remain, so retry
+    // DeleteOfflineQueue:
+    bool deleted = TelemetrySDK.DeleteOfflineQueue(apiKey, endpointUrl);
+    if (!deleted)
+    {
+        // While deletion returns false, keep the consent-withdrawn state
+        // and retry later or at next startup.
+    }
+}
+```
+
+### What It Does
+
+- Ends the active telemetry session.
+- Discards buffered events and batches still owned by the SDK without sending or
+  persisting them; requests already handed to the network may still complete.
+- Drops any active performance run without emitting `perf_run_end`.
+- Deletes the offline queue file for the active endpoint and API key.
+- Must be called from Unity's main thread; calls from other threads return `false`
+  and do nothing.
+
+The normal `Shutdown()` method is unchanged: it ends the session but still
+persists or sends buffered events.
+
+### Return Value and DeleteOfflineQueue
+
+`ShutdownAndDiscard()` returns `true` only when the on-disk offline queue file is
+confirmed deleted. It returns `false` if the call is refused (called off the main
+thread, SDK not initialized, or a discard is already running) or if the queue
+file could not be confirmed deleted (for example due to file locking). When
+refused, an initialized session keeps running.
+
+To tell the cases apart, check `TelemetrySDK.Instance.IsInitialized` after the
+call: if the SDK is still initialized, the call was refused; otherwise the
+SDK is not running and the stored queue may remain. In that case, retry queue
+deletion using `DeleteOfflineQueue`: while it returns `false`, keep the
+consent-withdrawn state and retry later or at next startup.
+
+On WebGL, both `ShutdownAndDiscard()` and `DeleteOfflineQueue()` always return
+`false` (when not refused), because the browser's stored IndexedDB copy cannot
+be confirmed deleted. A retry cannot confirm deletion. Keep consent withdrawn
+and treat deletion as unconfirmed; do not initialize while consent remains
+withdrawn. Consequently, re-consent on WebGL initializes without a confirmed
+deletion, so events stored before the withdrawal may be sent.
+
+```csharp
+bool deleted = TelemetrySDK.DeleteOfflineQueue(
+    apiKey: "your-api-key",
+    endpointUrl: "https://ingest.framedash.dev/v1/events"
+);
+```
+
+- Static method, callable only on the main thread while the SDK is not initialized
+  (returns `false` if initialized or if a discard is in progress).
+- Both parameters are required (`endpointUrl` is nullable). Passing a null or
+  empty `endpointUrl` uses the built-in default
+  (`https://ingest.framedash.dev/v1/events`). This is not necessarily what
+  `Initialize` used, as omitting `endpointUrl` retains the component's configured
+  endpoint. If a custom endpoint was used, passing an empty `endpointUrl` targets
+  the default endpoint's file and can return true while the real queue remains.
+  Pass the resolved endpoint URL and API key that the session actually used.
+  Passing an empty `apiKey` returns `false`.
+
+### Startup While Consent Is Withdrawn
+
+The SDK does not persist consent state across game restarts; your game must store
+the player's consent choice. While consent is withdrawn:
+
+- Do not call `TelemetrySDK.Initialize(...)`, as initialization reads and replays
+  the stored offline queue.
+- Keep the **Api Key** field on any scene `TelemetrySDK` component empty so it
+  does not auto-initialize in `Start()`. (A component instance that was previously
+  discarded latches itself and will not auto-initialize in a later `Start()`.)
+- Call `TelemetrySDK.DeleteOfflineQueue(apiKey, endpointUrl)` at startup if an
+  offline queue from an earlier consented session may remain on disk.
+  Both `ShutdownAndDiscard()` and `DeleteOfflineQueue()` check the main thread
+  against a thread ID captured in
+  `[RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]`.
+  Before that capture runs, both return `false` even on the main thread. A game
+  callback running in that same phase may execute before the ID is captured and
+  be refused (`false`). In practice `ShutdownAndDiscard()` runs after
+  `Initialize`, but call `DeleteOfflineQueue()` from `BeforeSceneLoad` or
+  later, or from a `MonoBehaviour` `Awake()` or `Start()` method.
+- When the player grants consent again later, calling `TelemetrySDK.Initialize(...)`
+  starts a new session. If consent is granted again before deletion is confirmed,
+  the game must resolve the remaining queue (`DeleteOfflineQueue` returns `true`)
+  before initializing; otherwise initialization may replay events collected
+  before the withdrawal.
+
+### Boundaries and Limitations
+
+- **Network handoff:** A request already handed to the network stack before the
+  call may still complete transmission. Requests or fallback tasks left by an
+  earlier session that ended with the normal shutdown (`Shutdown()`) are not
+  cancelled by this call.
+- **Concurrent threads:** Discard does not stop concurrent tracking calls from
+  other threads. Stop your game's worker-thread tracking calls before calling
+  `ShutdownAndDiscard()`. Calls made after discard returns record nothing.
+- **Shared queue files:** The offline queue is partitioned per endpoint and API
+  key, not per player. Deleting the queue removes all unsent events for all
+  players recorded in that file.
+- **Cross-process locking:** Another running instance of the game writing to the
+  same queue file is not stopped. Cross-process exclusion depends on whether the
+  runtime enforces `FileShare.None` across processes. An empty `<queue>.lock`
+  claim file remains on disk after deletion.
+- **Log callbacks:** Never call `ShutdownAndDiscard()` or `DeleteOfflineQueue()`
+  from `Application.logMessageReceived`, `Application.logMessageReceivedThreaded`,
+  or a custom `ILogHandler` (`Debug.unityLogger.logHandler`) that receives
+  Framedash SDK logs, as this can deadlock; and do not destroy the SDK
+  GameObject from a log callback.
+
 ## Local Development
 
 To point the Unity SDK at a local Framedash stack:
 
-1. Follow the root [local setup guide](../../README.md) to start Docker services. Then create the local environment files from the checked-in examples:
+1. Follow the local setup guide in the root README of the Framedash monorepo to start Docker services. Then create the local environment files from the checked-in examples:
    ```bash
    cp apps/web/.env.example apps/web/.env.local
    cp apps/ingest/.dev.vars.example apps/ingest/.dev.vars

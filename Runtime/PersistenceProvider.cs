@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using UnityEngine;
 
@@ -35,6 +36,14 @@ namespace Framedash
         public bool Clear() => true;
     }
 
+    // Internal so the public IPersistenceProvider contract stays unchanged.
+    internal interface IQueueFile
+    {
+        bool TryLoad(out TelemetryEvent[] events);
+
+        bool Append(TelemetryEvent[]? events, bool wholeOnly, out int accepted, out int existingCount);
+    }
+
     /// <summary>
     /// File-backed persistence provider. The queue is stored as a single
     /// hand-written binary file (no JSON/codegen dependency, matching the SDK's
@@ -43,12 +52,12 @@ namespace Framedash
     /// the path-injecting constructor uses only System.IO, so it is unit-tested
     /// under NextUnit with a temp path.
     /// </summary>
-    public sealed class FilePersistence : IPersistenceProvider
+    public sealed class FilePersistence : IPersistenceProvider, IQueueFile
     {
         /// <summary>
         /// Hard cap on the persisted queue length. Matches the UE5 SDK
         /// (FramedashConstants::MaxPersistedEvents). Appending beyond this drops the
-        /// oldest events so the on-disk queue cannot grow without bound.
+        /// incoming events so the on-disk queue cannot grow without bound.
         /// </summary>
         public const int MaxPersistedEvents = 1000;
 
@@ -58,7 +67,15 @@ namespace Framedash
         // a new FilePersistence over the same queue file while a prior flush may still be
         // writing to it, and both must serialize (matches the UE5 SDK's file-level lock).
         private static readonly object _fileLock = new object();
+        private static readonly HashSet<string> _claimedQueues = new HashSet<string>(StringComparer.Ordinal);
         private readonly string _queueFilePath;
+        // A file that could not be read at load may hold events that were never restored, so
+        // nothing is written over it for the rest of this instance's life. A later read failure
+        // fails only that operation, which writes nothing; the next operation reads again.
+        private bool _readFailed;
+        private bool _closed;
+        private string? _claimKey;
+        private FileStream? _lockStream;
 
         public FilePersistence(string queueFilePath)
         {
@@ -97,37 +114,73 @@ namespace Framedash
 
         public TelemetryEvent[] Load()
         {
+            TryLoad(out TelemetryEvent[] events);
+            return events;
+        }
+
+        bool IQueueFile.TryLoad(out TelemetryEvent[] events) => TryLoad(out events);
+
+        internal bool TryLoad(out TelemetryEvent[] events)
+        {
+            using (SdkLog.Hold())
             lock (_fileLock)
             {
-                return LoadFromDisk();
+                DeleteStaleTempFiles();
+                if (ReadQueue(out events)) return true;
+                _readFailed = true;
+                SdkLog.Warning("[Framedash] The offline queue could not be read; it is kept and not written this session.");
+                return false;
             }
         }
 
         public bool Save(TelemetryEvent[]? events)
         {
+            using (SdkLog.Hold())
             lock (_fileLock)
             {
+                if (_readFailed || _closed) return false;
                 return SaveToDisk(events);
             }
         }
 
         public bool Append(TelemetryEvent[]? events)
         {
-            if (events == null || events.Length == 0) return true;
+            if (!Append(events, out int accepted, out _)) return false;
+            int dropped = (events?.Length ?? 0) - accepted;
+            if (dropped > 0)
+                SdkLog.Warning($"[Framedash] Offline queue full. Dropped {dropped} newest event(s) instead of persisting them.");
+            return true;
+        }
 
+        bool IQueueFile.Append(TelemetryEvent[]? events, bool wholeOnly, out int accepted, out int existingCount)
+            => Append(events, wholeOnly, out accepted, out existingCount);
+
+        internal bool Append(TelemetryEvent[]? events, out int accepted, out int existingCount)
+            => Append(events, wholeOnly: false, out accepted, out existingCount);
+
+        // Acks address the head by position, so a full queue refuses incoming events, never the
+        // head. A possibly delivered envelope is kept whole: a split part gets a new dedup token.
+        internal bool Append(TelemetryEvent[]? events, bool wholeOnly, out int accepted, out int existingCount)
+        {
+            accepted = 0;
+            existingCount = -1;
+            using (SdkLog.Hold())
             lock (_fileLock)
             {
-                var existing = new List<TelemetryEvent>(LoadFromDisk());
-                existing.AddRange(events);
+                if (_closed || !ReadQueue(out TelemetryEvent[] existing)) return false;
+                existingCount = existing.Length;
+                if (events == null || events.Length == 0) return true;
 
-                int overflow = existing.Count - MaxPersistedEvents;
-                if (overflow > 0)
-                {
-                    existing.RemoveRange(0, overflow);
-                    Debug.LogWarning($"[Framedash] Offline queue full. Dropped {overflow} oldest persisted event(s).");
-                }
+                int kept = Math.Min(Math.Max(0, MaxPersistedEvents - existing.Length), events.Length);
+                if (wholeOnly && kept < events.Length) kept = 0;
+                if (kept == 0) return true;
 
-                return SaveToDisk(existing.ToArray());
+                var merged = new TelemetryEvent[existing.Length + kept];
+                Array.Copy(existing, merged, existing.Length);
+                Array.Copy(events, 0, merged, existing.Length, kept);
+                if (!SaveToDisk(merged)) return false;
+                accepted = kept;
+                return true;
             }
         }
 
@@ -135,9 +188,10 @@ namespace Framedash
         {
             if (count <= 0) return true;
 
+            using (SdkLog.Hold())
             lock (_fileLock)
             {
-                var existing = LoadFromDisk();
+                if (_closed || !ReadQueue(out TelemetryEvent[] existing)) return false;
                 if (existing.Length == 0) return true;
                 if (count >= existing.Length) return ClearFromDisk();
 
@@ -149,19 +203,221 @@ namespace Framedash
 
         public bool Clear()
         {
+            using (SdkLog.Hold())
             lock (_fileLock)
             {
+                if (_readFailed || _closed) return false;
                 return ClearFromDisk();
             }
         }
 
+        // After the discarding shutdown, a write left over from its session would recreate what
+        // the caller asked to delete.
+        internal void Close()
+        {
+            using (SdkLog.Hold())
+            lock (_fileLock) _closed = true;
+        }
+
+        // Without the writer claim the file may belong to another running instance, so it is kept.
+        internal bool DeleteUnderClaim()
+        {
+            if (!TryClaimWriter()) return false;
+            try
+            {
+                return Purge();
+            }
+            finally
+            {
+                ReleaseWriter();
+            }
+        }
+
+        // Clear() refuses after a failed read so that an unreadable queue is kept for the next run;
+        // a withdrawn consent is the opposite instruction. Unlike DeleteStaleTempFiles it does not
+        // spare a live writer's temp: the caller holds the writer claim.
+        internal bool Purge()
+        {
+            using (SdkLog.Hold())
+            lock (_fileLock)
+            {
+                if (!TryListStoredFiles(_queueFilePath, out string[] stored)) return false;
+                bool deleted = true;
+                foreach (string path in stored)
+                {
+                    try
+                    {
+                        File.Delete(path);
+                    }
+                    catch (Exception)
+                    {
+                        deleted = false;
+                    }
+                }
+                return deleted && TryListStoredFiles(_queueFilePath, out stored) && stored.Length == 0;
+            }
+        }
+
+        // File.Exists and Directory.Exists also answer false when the path cannot be checked, so
+        // absence is taken only from a listing that succeeded. The caller holds the claim, whose file
+        // is in this directory, so a missing directory means the storage became unavailable.
+        internal static bool TryListStoredFiles(string queueFilePath, out string[] stored)
+        {
+            stored = Array.Empty<string>();
+            try
+            {
+                string fullPath = Path.GetFullPath(queueFilePath);
+                string? directory = Path.GetDirectoryName(fullPath);
+                if (string.IsNullOrEmpty(directory)) return false;
+                string queueName = Path.GetFileName(fullPath);
+                // Case is ignored here, not by a platform-dependent pattern: a case-insensitive file system opens any case.
+                stored = Array.FindAll(Directory.GetFiles(directory), path =>
+                {
+                    string name = Path.GetFileName(path);
+                    return string.Equals(name, queueName, StringComparison.OrdinalIgnoreCase) || IsTempName(name, queueName);
+                });
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        // Only the names TempPathFor writes: "<queue>.tmp" and "<queue>.<pid>.tmp".
+        private static bool IsTempName(string name, string queueName)
+        {
+            if (string.Equals(name, queueName + ".tmp", StringComparison.OrdinalIgnoreCase)) return true;
+            int start = queueName.Length + 1;
+            int length = name.Length - start - ".tmp".Length;
+            if (length <= 0 || !name.StartsWith(queueName + ".", StringComparison.OrdinalIgnoreCase)
+                || !name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return false;
+            for (int i = start; i < start + length; i++)
+            {
+                if (name[i] < '0' || name[i] > '9') return false;
+            }
+            return true;
+        }
+
+        // Positional acks assume one writer per queue file. Two processes sharing
+        // persistentDataPath (editor clones, a second desktop instance) would otherwise restore
+        // the same prefix and delete each other's unsent events. The exclusive open keeps
+        // processes apart only where the runtime maps FileShare.None to an OS-level lock.
+        internal bool TryClaimWriter()
+        {
+            if (_claimKey != null) return true;
+            string key;
+            try
+            {
+                key = Path.GetFullPath(_queueFilePath);
+            }
+            catch (Exception)
+            {
+                key = _queueFilePath;
+            }
+
+            lock (_claimedQueues)
+            {
+                if (!_claimedQueues.Add(key)) return false;
+            }
+            try
+            {
+                string? directory = Path.GetDirectoryName(_queueFilePath);
+                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+                _lockStream = new FileStream(_queueFilePath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                _claimKey = key;
+                return true;
+            }
+            catch (Exception)
+            {
+                lock (_claimedQueues) _claimedQueues.Remove(key);
+                return false;
+            }
+        }
+
+        internal void ReleaseWriter()
+        {
+            if (_claimKey == null) return;
+            try
+            {
+                _lockStream?.Dispose();
+            }
+            catch (Exception)
+            {
+            }
+            _lockStream = null;
+            lock (_claimedQueues) _claimedQueues.Remove(_claimKey);
+            _claimKey = null;
+        }
+
+
+        // Process is unsupported on some players (iOS, WebGL); a failed PID lookup must
+        // only lose the per-process temp name, not disable persistence.
+        private static string TempPathFor(string queueFilePath)
+        {
+            try
+            {
+                return queueFilePath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".tmp";
+            }
+            catch (Exception)
+            {
+                return queueFilePath + ".tmp";
+            }
+        }
+
+        // A temp name carries its writer's PID. A live process's temp may be mid-write, while this
+        // process's own temp cannot be: every write holds _fileLock.
+        private void DeleteStaleTempFiles()
+        {
+            try
+            {
+                string? directory = Path.GetDirectoryName(Path.GetFullPath(_queueFilePath));
+                if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return;
+                string prefix = Path.GetFileName(_queueFilePath) + ".";
+                string ownTemp = Path.GetFileName(TempPathFor(_queueFilePath));
+                foreach (string path in Directory.GetFiles(directory, prefix + "*"))
+                {
+                    string name = Path.GetFileName(path);
+                    if (!name.StartsWith(prefix, StringComparison.Ordinal) || !name.EndsWith(".tmp", StringComparison.Ordinal)) continue;
+                    if (name != ownTemp && !IsDeadWriterTemp(name, prefix)) continue;
+                    try
+                    {
+                        File.Delete(path);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private static bool IsDeadWriterTemp(string name, string prefix)
+        {
+            int pidLength = name.Length - prefix.Length - ".tmp".Length;
+            if (pidLength <= 0) return false;
+            if (!int.TryParse(name.Substring(prefix.Length, pidLength), NumberStyles.None, CultureInfo.InvariantCulture, out int pid)) return false;
+            try
+            {
+                using (System.Diagnostics.Process.GetProcessById(pid)) return false;
+            }
+            catch (ArgumentException)
+            {
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
 
         private bool SaveToDisk(TelemetryEvent[]? events)
         {
             if (events == null || events.Length == 0) return ClearFromDisk();
 
-            // Declared outside the try so the catch can clean it up if the swap fails.
-            string tempPath = _queueFilePath + "." + System.Diagnostics.Process.GetCurrentProcess().Id + ".tmp";
+            string tempPath = TempPathFor(_queueFilePath);
             try
             {
                 string? directory = Path.GetDirectoryName(_queueFilePath);
@@ -188,7 +444,7 @@ namespace Framedash
                 // per attempt across runs.
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); }
                 catch {   }
-                Debug.LogWarning($"[Framedash] Failed to write offline queue: {e.Message}");
+                SdkLog.Warning($"[Framedash] Failed to write offline queue: {e.Message}");
                 return false;
             }
         }
@@ -202,27 +458,59 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogWarning($"[Framedash] Failed to clear offline queue: {e.Message}");
+                SdkLog.Warning($"[Framedash] Failed to clear offline queue: {e.Message}");
                 return false;
             }
         }
 
-        private TelemetryEvent[] LoadFromDisk()
+        private bool ReadQueue(out TelemetryEvent[] events)
         {
-            if (!File.Exists(_queueFilePath)) return Array.Empty<TelemetryEvent>();
+            events = Array.Empty<TelemetryEvent>();
+            if (_readFailed) return false;
+            if (!File.Exists(_queueFilePath)) return true;
+
+            byte[]? bytes = null;
+            try
+            {
+                using (var stream = File.OpenRead(_queueFilePath))
+                {
+                    long size = stream.Length;
+                    if (size <= OfflineQueueCodec.MaxFileBytes)
+                    {
+                        using (var reader = new BinaryReader(stream))
+                            bytes = reader.ReadBytes(checked((int)size));
+                        if (bytes.Length != size) throw new EndOfStreamException();
+                    }
+                }
+                if (bytes == null)
+                {
+                    SdkLog.Warning("[Framedash] Ignoring an offline queue larger than any queue this SDK writes.");
+                    TryDelete();
+                    return true;
+                }
+            }
+            catch (Exception e) when (e is FileNotFoundException || e is DirectoryNotFoundException)
+            {
+                return true;
+            }
+            catch (Exception e)
+            {
+                SdkLog.Warning($"[Framedash] Failed to read the offline queue: {e.Message}");
+                return false;
+            }
 
             try
             {
-                byte[] bytes = File.ReadAllBytes(_queueFilePath);
-                return OfflineQueueCodec.Deserialize(bytes);
+                events = OfflineQueueCodec.Deserialize(bytes);
+                return true;
             }
             catch (Exception e)
             {
                 // A corrupt/incompatible file is never the game's problem: discard it
                 // so it cannot wedge every future load, and start with an empty queue.
-                Debug.LogWarning($"[Framedash] Ignoring unreadable offline queue: {e.Message}");
+                SdkLog.Warning($"[Framedash] Ignoring unreadable offline queue: {e.Message}");
                 TryDelete();
-                return Array.Empty<TelemetryEvent>();
+                return true;
             }
         }
 

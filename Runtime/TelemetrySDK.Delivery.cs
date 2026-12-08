@@ -12,7 +12,9 @@ namespace Framedash
             try
             {
                 if (Interlocked.CompareExchange(ref _isFlushing, 1, 0) != 0) return;
-                if (!_initialized || (_buffer.Count == 0 && _inFlightBatch == null && _retainedBlockingBatch == null))
+                if (_initialized) ReclaimUnpersisted();
+                if (!_initialized || (_buffer.Count == 0 && _inFlightBatch == null && _retainedBlockingBatch == null)
+                    || (_offlineQueueActive && _offlineQueue.PendingOperations >= OfflineQueueWriter.MaxPendingOperations))
                 {
                     Interlocked.Exchange(ref _isFlushing, 0);
                     return;
@@ -24,21 +26,14 @@ namespace Framedash
                 _flushRequested = false;
                 if (!retainedFromBlocking) Interlocked.Exchange(ref _estimatedPayloadBytes, 0);
 
-                // Head-alignment guard: if the ring dropped events since restore while
-                // persisted events are still pending ack, the in-memory head no longer
-                // lines up with the on-disk head, so a positional DropOldest could ack the
-                // wrong events. Conservatively clear the queue and stop positional acking
-                // (the evicted events are old telemetry shed under sustained overload).
-                if (_offlineQueueActive && _pendingPersistedEventsToAck > 0
-                    && _buffer.DroppedCount != _persistedDropBaseline)
-                {
-                    _persistence.Clear();
-                    _pendingPersistedEventsToAck = 0;
-                    _persistedDropBaseline = _buffer.DroppedCount;
-                    Debug.LogWarning("[Framedash] Offline queue head misaligned after a buffer overflow; cleared the persisted queue to avoid acking the wrong events.");
-                }
+                AccountForPrefixEvictions();
 
-                TelemetryEvent[] batch = _inFlightBatch ?? _retainedBlockingBatch ?? _buffer.DequeueAll();
+                // The whole persisted prefix rides in one batch: acks are positional, so a later
+                // prefix chunk delivered after an earlier one failed would drop the wrong events.
+                TelemetryEvent[] batch = _inFlightBatch ?? _retainedBlockingBatch
+                    ?? _buffer.DequeueLeading(FlushChunkPolicy.BudgetBytes(_flushPolicy.MaxPayloadBytes),
+                        _pendingPersistedEventsToAck);
+                bool drainRemaining = !retainedFromBlocking && _buffer.Count > 0;
                 if (ReferenceEquals(batch, _retainedBlockingBatch))
                 {
                     _retainedBlockingBatch = null;
@@ -55,16 +50,17 @@ namespace Framedash
                 // this in-flight send (the blocked main thread cannot advance its coroutine).
                 _inFlightBatch = batch;
                 _inFlightPersistedCount = persistedCount;
-                _inFlightFlush = StartCoroutine(FlushCoroutine(batch, _flushGeneration, persistedCount, retainedFromBlocking));
+                _inFlightFlush = StartCoroutine(FlushCoroutine(batch, _flushGeneration, persistedCount, retainedFromBlocking, drainRemaining));
             }
             catch (Exception e)
             {
                 Interlocked.Exchange(ref _isFlushing, 0);
-                Debug.LogError($"[Framedash] Flush() failed: {e}");
+                SdkLog.Error($"[Framedash] Flush() failed: {e}");
             }
         }
 
-        private IEnumerator FlushCoroutine(TelemetryEvent[] events, int generation, int persistedCount, bool retainInMemory)
+        private IEnumerator FlushCoroutine(TelemetryEvent[] events, int generation, int persistedCount, bool retainInMemory,
+            bool drainRemaining)
         {
             var result = new DeliveryResult();
             try
@@ -85,12 +81,32 @@ namespace Framedash
                         _inFlightBatch = UndeliveredTail(events, result.DeliveredLeadingCount);
                         _inFlightPersistedCount = 0;
                     }
-                    else
+                    else if (_offlineQueueActive && _persistingForPause && persistedCount == 0)
                     {
-                        ApplyPersistenceResult(events, persistedCount, result.DeliveredLeadingCount, out _inFlightBatch);
+                        // Pause persists this tail itself, after the ring, so the ring can still
+                        // extend a persisted prefix that the file holds exactly.
+                        _inFlightBatch = UndeliveredTail(events, result.DeliveredLeadingCount);
                         _inFlightPersistedCount = 0;
                     }
-                    if (retainInMemory && _inFlightBatch == null && _initialized
+                    else if (_offlineQueueActive && (!_initialized || _persistingForPause))
+                    {
+                        // Stopped by Shutdown or pause, which hold the lifecycle lock and must not
+                        // wait for the worker; their queue is already drained, so this runs inline.
+                        ApplyPersistenceResult(events, persistedCount, result.DeliveredLeadingCount,
+                            Timeout.Infinite, out _inFlightBatch);
+                        _inFlightPersistedCount = 0;
+                    }
+                    else
+                    {
+                        if (_offlineQueueActive)
+                            _offlineQueue.SubmitReconcile(events, persistedCount, result.DeliveredLeadingCount);
+                        _inFlightBatch = null;
+                        _inFlightPersistedCount = 0;
+                    }
+                    // A backlog drains chunk by chunk only while delivery succeeds; after a failure the
+                    // normal triggers pace the next attempt instead of chaining retry ladders.
+                    bool continueDrain = drainRemaining && result.DeliveredLeadingCount == events.Length;
+                    if ((retainInMemory || continueDrain) && _inFlightBatch == null && _initialized
                         && (_buffer.Count > 0 || _retainedBlockingBatch != null))
                         _flushRequested = true;
                     _inFlightFlush = null;
@@ -99,41 +115,42 @@ namespace Framedash
             }
         }
 
-        // Re-appending an undelivered persisted prefix would duplicate it on the next run.
         private bool ApplyPersistenceResult(TelemetryEvent[] events, int persistedCount, int deliveredLeadingCount,
-            out TelemetryEvent[] unpersisted)
+            int timeoutMs, out TelemetryEvent[] unpersisted)
         {
             unpersisted = null;
             if (!_offlineQueueActive) return true;
-            int ackCount = Math.Min(persistedCount, deliveredLeadingCount);
-            bool persistenceOk = ackCount == 0 || !_persistenceAcknowledgementFailed;
-            int persistStart = Math.Max(deliveredLeadingCount, persistedCount);
-            TelemetryEvent[] fresh = persistStart < events.Length ? UndeliveredTail(events, persistStart) : null;
-            try
-            {
-                // A later positional ack cannot skip an earlier prefix that failed removal.
-                if (ackCount > 0 && persistenceOk && !_persistence.DropOldest(ackCount))
-                {
-                    _persistenceAcknowledgementFailed = true;
-                    persistenceOk = false;
-                    Debug.LogWarning("[Framedash] Offline queue acknowledgement failed; positional acknowledgements are paused until reinitialization. Delivered events may replay.");
-                }
+            return _offlineQueue.Reconcile(events, persistedCount, deliveredLeadingCount, timeoutMs, out unpersisted);
+        }
 
-                if (fresh != null && !_persistence.Append(fresh))
-                {
-                    persistenceOk = false;
-                    unpersisted = fresh;
-                    Debug.LogWarning($"[Framedash] Offline queue write failed; retaining {fresh.Length} event(s) outside the producer ring for retry.");
-                }
-                return persistenceOk;
-            }
-            catch (Exception e)
-            {
-                if (ackCount > 0) _persistenceAcknowledgementFailed = true;
-                unpersisted = fresh;
-                Debug.LogError($"[Framedash] Offline queue update failed: {e}");
-                return false;
-            }
+        private static int RemainingBudgetMs(System.Diagnostics.Stopwatch elapsed, int budgetMs)
+        {
+            long remaining = budgetMs - elapsed.ElapsedMilliseconds;
+            return remaining > 0 ? (int)remaining : 0;
+        }
+
+        // Once the ring has evicted a persisted-prefix event, the remaining prefix no longer lines
+        // up with the file head, so positional acks stop for the session. The file keeps every
+        // event: the cost is duplicates on the next launch, never loss.
+        private void AccountForPrefixEvictions()
+        {
+            int dropped = _buffer.DroppedCount - _persistedDropBaseline;
+            _persistedDropBaseline = _buffer.DroppedCount;
+            if (!_offlineQueueActive || _pendingPersistedEventsToAck <= 0 || dropped <= 0) return;
+            _pendingPersistedEventsToAck = OfflineQueueWriter.RemainingPersistedPrefix(_pendingPersistedEventsToAck, dropped);
+            _offlineQueue.StopAcknowledgements();
+            SdkLog.Warning("[Framedash] A buffer overflow evicted restored offline-queue events; acknowledgements stop for this session and the queue keeps the events for the next launch.");
+        }
+
+        // A tail whose append failed on the persistence worker is sent as the next envelope, as a
+        // failed main-thread append was before.
+        private void ReclaimUnpersisted()
+        {
+            if (!_offlineQueueActive || _inFlightBatch != null) return;
+            TelemetryEvent[] retry = _offlineQueue.TakeUnpersisted();
+            if (retry == null) return;
+            _inFlightBatch = retry;
+            _inFlightPersistedCount = 0;
         }
 
         /// <summary>
@@ -149,7 +166,7 @@ namespace Framedash
                 // deadlock against the main loop the blocked caller waits on.
                 if (Thread.CurrentThread.ManagedThreadId != _mainThreadId)
                 {
-                    Debug.LogWarning("[Framedash] FlushBlocking() must be called from the main thread. Ignored.");
+                    SdkLog.Warning("[Framedash] FlushBlocking() must be called from the main thread. Ignored.");
                     return false;
                 }
 
@@ -165,10 +182,21 @@ namespace Framedash
 #if UNITY_WEBGL
                 // WebGL has no sockets and cannot block its single thread; the async path
                 // + offline queue remain the only delivery mechanism there.
-                Debug.LogWarning("[Framedash] FlushBlocking() is not supported on WebGL; use Flush().");
+                SdkLog.Warning("[Framedash] FlushBlocking() is not supported on WebGL; use Flush().");
                 return false;
 #else
                 var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                System.Collections.Generic.List<TelemetryEvent[]> unpersisted = null;
+                if (_offlineQueueActive)
+                {
+                    // Nothing has changed yet, so a queue that cannot drain in time leaves every
+                    // event where it was.
+                    if (!_offlineQueue.WaitUntilIdle(budgetMs)) return false;
+                    ReclaimUnpersisted();
+                    // A true result must cover every envelope the worker handed back, not only
+                    // the one an async flush would reclaim next.
+                    unpersisted = _offlineQueue.TakeAllUnpersisted();
+                }
 
                 // Reclaim any in-flight async flush BEFORE draining the buffer: the blocked
                 // main thread cannot pump its coroutine, so its already-dequeued batch must
@@ -196,7 +224,7 @@ namespace Framedash
 
                 try
                 {
-                    return DrainBlocking(inFlight, inFlightPersisted, elapsed, budgetMs);
+                    return DrainBlocking(inFlight, inFlightPersisted, unpersisted, elapsed, budgetMs);
                 }
                 finally
                 {
@@ -215,7 +243,7 @@ namespace Framedash
                 // Never throw out of a public method; release the guard defensively in case
                 // the failure happened after it was taken.
                 Interlocked.Exchange(ref _isFlushing, 0);
-                Debug.LogError($"[Framedash] FlushBlocking() failed: {e}");
+                SdkLog.Error($"[Framedash] FlushBlocking() failed: {e}");
                 return false;
             }
         }
@@ -223,19 +251,10 @@ namespace Framedash
 #if !UNITY_WEBGL
         // Merging envelopes changes the consumer's hash and can duplicate an uncertain send.
         private bool DrainBlocking(TelemetryEvent[] inFlight, int inFlightPersisted,
+            System.Collections.Generic.List<TelemetryEvent[]> unpersisted,
             System.Diagnostics.Stopwatch elapsed, int budgetMs)
         {
-            // Head-alignment guard (same as Flush): a ring overflow since restore desyncs
-            // the in-memory head from the on-disk head, so positional acking is unsafe --
-            // conservatively clear the persisted queue.
-            if (_offlineQueueActive && _pendingPersistedEventsToAck > 0
-                && _buffer.DroppedCount != _persistedDropBaseline)
-            {
-                _persistence.Clear();
-                _pendingPersistedEventsToAck = 0;
-                _persistedDropBaseline = _buffer.DroppedCount;
-                Debug.LogWarning("[Framedash] Offline queue head misaligned after a buffer overflow; cleared the persisted queue to avoid acking the wrong events.");
-            }
+            AccountForPrefixEvictions();
 
             bool producerDeferred = _retainedBlockingBatch != null;
             if (!producerDeferred)
@@ -253,7 +272,7 @@ namespace Framedash
             int bufferedPersisted = producerDeferred ? 0 : Math.Min(_pendingPersistedEventsToAck, buffered.Length);
             _pendingPersistedEventsToAck -= bufferedPersisted;
 
-            TelemetryEvent[][] envelopes = BatchPolicy.BuildBlockingEnvelopes(buffered, inFlight);
+            TelemetryEvent[][] envelopes = BatchPolicy.BuildBlockingEnvelopes(buffered, inFlight, unpersisted);
             if (envelopes.Length == 0) return true;
 
             var sender = new BlockingHttpSender(_transport.EndpointUrl, _effectiveApiKey, SdkVersion, _transport.BlockingDnsResolver);
@@ -266,6 +285,7 @@ namespace Framedash
 
             int deliveredBuffered = 0;
             int deliveredInFlight = 0;
+            var deliveredUnpersisted = new System.Collections.Generic.Dictionary<TelemetryEvent[], int>();
             // Strict budget contract: a 2xx confirmed at/after the deadline still ACKS its
             // events (delivered counts include them, so they are DropOldest'd / not
             // re-persisted -- never resent, no duplicate), but the flush as a whole reports
@@ -275,12 +295,14 @@ namespace Framedash
             {
                 // Preserve an async envelope's accepted shape for deduplication; blocking
                 // snapshots use deterministic splits to bound serialization work.
-                bool isInFlight = ReferenceEquals(envelope, inFlight);
+                bool isBuffered = ReferenceEquals(envelope, buffered);
                 int delivered = BlockingFlush.SendLeading(
                     envelope, _maxPayloadBytes, clock, budgetMs, post,
-                    allowChunkBytesSplit: !isInFlight, out bool envelopeWithinBudget);
+                    allowChunkBytesSplit: isBuffered, out bool envelopeWithinBudget);
                 if (!envelopeWithinBudget) withinBudget = false;
-                if (isInFlight) deliveredInFlight = delivered; else deliveredBuffered = delivered;
+                if (isBuffered) deliveredBuffered = delivered;
+                else if (ReferenceEquals(envelope, inFlight)) deliveredInFlight = delivered;
+                else deliveredUnpersisted[envelope] = delivered;
             }
 
             // Reconcile the older prefix before appending: a bounded append can evict the
@@ -288,14 +310,28 @@ namespace Framedash
             bool allDelivered = true;
             if (inFlight != null && inFlight.Length > 0)
             {
-                if (!ReconcileBlockingDelivery(inFlight, inFlightPersisted, deliveredInFlight, out _inFlightBatch))
+                if (!ReconcileBlockingDelivery(inFlight, inFlightPersisted, deliveredInFlight,
+                        RemainingBudgetMs(elapsed, budgetMs), out _inFlightBatch))
                     allDelivered = false;
                 _inFlightPersistedCount = 0;
             }
             if (buffered.Length > 0
-                && !ReconcileBlockingEnvelope(buffered, bufferedPersisted, deliveredBuffered))
+                && !ReconcileBlockingEnvelope(buffered, bufferedPersisted, deliveredBuffered,
+                    RemainingBudgetMs(elapsed, budgetMs)))
             {
                 allDelivered = false;
+            }
+            if (unpersisted != null)
+            {
+                foreach (TelemetryEvent[] envelope in unpersisted)
+                {
+                    deliveredUnpersisted.TryGetValue(envelope, out int delivered);
+                    if (ReconcileBlockingDelivery(envelope, 0, delivered, RemainingBudgetMs(elapsed, budgetMs),
+                            out TelemetryEvent[] tail))
+                        continue;
+                    allDelivered = false;
+                    if (tail != null && tail.Length > 0) _offlineQueue.ReturnUnpersisted(tail);
+                }
             }
 
             if (producerDeferred && _buffer.Count > 0)
@@ -304,27 +340,27 @@ namespace Framedash
                 allDelivered = false;
             }
             if (allDelivered && _verboseLogging)
-                Debug.Log($"[Framedash] FlushBlocking delivered {deliveredInFlight + deliveredBuffered} event(s).");
+                SdkLog.Info($"[Framedash] FlushBlocking delivered {deliveredInFlight + deliveredBuffered} event(s).");
             // A late-confirmed delivery was still acked above (no resend, no duplicate);
             // the false return only reports that confirmation missed the budget.
             return allDelivered && withinBudget;
         }
 
         // Merging envelopes would change the consumer's dedup token.
-        private bool ReconcileBlockingEnvelope(TelemetryEvent[] events, int persistedCount, int delivered)
+        private bool ReconcileBlockingEnvelope(TelemetryEvent[] events, int persistedCount, int delivered, int timeoutMs)
         {
-            return ReconcileBlockingDelivery(events, persistedCount, delivered, out _retainedBlockingBatch);
+            return ReconcileBlockingDelivery(events, persistedCount, delivered, timeoutMs, out _retainedBlockingBatch);
         }
 
         private bool ReconcileBlockingDelivery(TelemetryEvent[] events, int persistedCount, int delivered,
-            out TelemetryEvent[] retained)
+            int timeoutMs, out TelemetryEvent[] retained)
         {
             retained = null;
             if (events == null || events.Length == 0) return true;
             bool persisted = true;
             if (_offlineQueueActive)
             {
-                persisted = ApplyPersistenceResult(events, persistedCount, delivered, out retained);
+                persisted = ApplyPersistenceResult(events, persistedCount, delivered, timeoutMs, out retained);
             }
             else if (delivered < events.Length)
             {
@@ -349,6 +385,10 @@ namespace Framedash
         {
             try
             {
+                // A worker op's log line can reach a game log handler that calls Track, which
+                // takes the lifecycle lock, so the worker is drained before that lock is held.
+                if (_initialized && _offlineQueueActive) _offlineQueue.WaitUntilIdle();
+                using (SdkLog.Hold())
                 lock (_lifecycleGate)
                 {
                     if (!_initialized) return;
@@ -369,10 +409,13 @@ namespace Framedash
                     {
                         // Stopped iterators may not finalize; reconcile any remaining owned envelope.
                         if (_inFlightBatch != null)
-                            ApplyPersistenceResult(_inFlightBatch, _inFlightPersistedCount, 0, out _inFlightBatch);
+                            ApplyPersistenceResult(_inFlightBatch, _inFlightPersistedCount, 0, Timeout.Infinite, out _inFlightBatch);
                         _inFlightPersistedCount = 0;
                         if (_retainedBlockingBatch != null)
-                            ApplyPersistenceResult(_retainedBlockingBatch, 0, 0, out _retainedBlockingBatch);
+                            ApplyPersistenceResult(_retainedBlockingBatch, 0, 0, Timeout.Infinite, out _retainedBlockingBatch);
+                        for (TelemetryEvent[] retry = _offlineQueue.TakeUnpersisted(); retry != null; retry = _offlineQueue.TakeUnpersisted())
+                            ApplyPersistenceResult(retry, 0, 0, Timeout.Infinite, out _);
+                        AccountForPrefixEvictions();
                         TelemetryEvent[] remaining = _buffer.DequeueAll();
                         // Skip the leading block already on disk (restored this run and not yet
                         // flushed); appending it would double-persist those events and resend
@@ -383,10 +426,10 @@ namespace Framedash
                         {
                             var fresh = new TelemetryEvent[freshCount];
                             Array.Copy(remaining, alreadyPersisted, fresh, 0, freshCount);
-                            if (_persistence.Append(fresh))
-                                Debug.Log($"[Framedash] Shutdown: persisted {freshCount} buffered event(s) for next run.");
+                            if (_offlineQueue.Append(fresh))
+                                SdkLog.Info($"[Framedash] Shutdown: persisted {freshCount} buffered event(s) for next run.");
                             else
-                                Debug.LogWarning($"[Framedash] Shutdown: {freshCount} buffered event(s) could not be persisted.");
+                                SdkLog.Warning($"[Framedash] Shutdown: {freshCount} buffered event(s) could not be persisted.");
                         }
                     }
                     else
@@ -404,12 +447,14 @@ namespace Framedash
                             _inFlightFlush = StartCoroutine(FlushShutdownEnvelopes(envelopes.ToArray(), _flushGeneration));
                         }
                     }
-                    Debug.Log("[Framedash] SDK shut down.");
+                    _queueFile?.ReleaseWriter();
+                    _queueFile = null;
+                    SdkLog.Info("[Framedash] SDK shut down.");
                 }
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] Shutdown() failed: {e}");
+                SdkLog.Error($"[Framedash] Shutdown() failed: {e}");
             }
         }
 
@@ -468,12 +513,101 @@ namespace Framedash
             // Wrap so no exception escapes the engine callback (the NEVER-throw hard rule).
             try
             {
-                if (pauseStatus) Flush();
+                if (!pauseStatus) return;
+                if (_initialized && _offlineQueueActive) PersistForPause();
+                else Flush();
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] OnApplicationPause() failed: {e}");
+                SdkLog.Error($"[Framedash] OnApplicationPause() failed: {e}");
             }
+        }
+
+        // A suspended app cannot advance a coroutine send and may be killed in the background,
+        // so pause writes every owned event that is not already on disk to the offline queue.
+        // The persisted prefix stays at the ring head so its positional acks still line up with
+        // the file head. Events the queue refuses stay in memory.
+        private void PersistForPause()
+        {
+            // Drained before the lifecycle lock for the same reason as Shutdown.
+            _offlineQueue.WaitUntilIdle();
+            using (SdkLog.Hold())
+            lock (_lifecycleGate)
+            {
+                if (!_initialized || !_offlineQueueActive) return;
+                if (_inFlightFlush != null)
+                {
+                    _persistingForPause = true;
+                    try
+                    {
+                        StopCoroutine(_inFlightFlush);
+                    }
+                    finally
+                    {
+                        _persistingForPause = false;
+                    }
+                    _inFlightFlush = null;
+                    _transport.AbortInFlightRequest();
+                }
+                _flushGeneration++;
+                Interlocked.Exchange(ref _isFlushing, 0);
+
+                AccountForPrefixEvictions();
+                PersistRingForPause();
+
+                var unpersisted = new System.Collections.Generic.List<TelemetryEvent[]>();
+                if (_inFlightBatch != null)
+                    KeepUnpersisted(ApplyPersistenceResult(_inFlightBatch, _inFlightPersistedCount, 0, Timeout.Infinite, out var tail), tail, unpersisted);
+                _inFlightBatch = null;
+                _inFlightPersistedCount = 0;
+                if (_retainedBlockingBatch != null)
+                    KeepUnpersisted(ApplyPersistenceResult(_retainedBlockingBatch, 0, 0, Timeout.Infinite, out var tail), tail, unpersisted);
+                _retainedBlockingBatch = null;
+                for (TelemetryEvent[] retry = _offlineQueue.TakeUnpersisted(); retry != null; retry = _offlineQueue.TakeUnpersisted())
+                    KeepUnpersisted(ApplyPersistenceResult(retry, 0, 0, Timeout.Infinite, out var tail), tail, unpersisted);
+
+                if (unpersisted.Count == 0) return;
+                int total = 0;
+                foreach (TelemetryEvent[] part in unpersisted) total += part.Length;
+                var retained = new TelemetryEvent[total];
+                int offset = 0;
+                foreach (TelemetryEvent[] part in unpersisted)
+                {
+                    Array.Copy(part, 0, retained, offset, part.Length);
+                    offset += part.Length;
+                }
+                _inFlightBatch = retained;
+                _flushRequested = true;
+                SdkLog.Warning($"[Framedash] Pause: {total} event(s) could not be persisted; keeping them in memory.");
+            }
+        }
+
+        // The ring tail is appended first: when the file then held exactly the in-memory prefix,
+        // the appended events extend that prefix and stay in the ring, so the first flush after
+        // resume delivers and acknowledges them instead of leaving them on disk until the next
+        // launch. Otherwise they leave memory as before, except what the queue refused.
+        private void PersistRingForPause()
+        {
+            TelemetryEvent[] buffered = _buffer.DequeueAll();
+            int prefix = Math.Min(_pendingPersistedEventsToAck, buffered.Length);
+            for (int i = 0; i < prefix; i++) _buffer.Enqueue(buffered[i]);
+            if (prefix == buffered.Length) return;
+
+            TelemetryEvent[] fresh = OfflineQueueWriter.Tail(buffered, prefix);
+            bool appended = _offlineQueue.AppendInline(fresh, out int accepted, out int existingCount);
+            bool extendsPrefix = OfflineQueueWriter.ExtendsPersistedPrefix(appended, existingCount, prefix);
+            int keepFrom = extendsPrefix ? 0 : accepted;
+            for (int i = keepFrom; i < fresh.Length; i++) _buffer.Enqueue(fresh[i]);
+            if (extendsPrefix) _pendingPersistedEventsToAck = prefix + accepted;
+            if (extendsPrefix || keepFrom < fresh.Length) _flushRequested = true;
+            if (!appended)
+                SdkLog.Warning($"[Framedash] Pause: {fresh.Length} buffered event(s) could not be persisted; keeping them in memory.");
+        }
+
+        private static void KeepUnpersisted(bool persisted, TelemetryEvent[] tail,
+            System.Collections.Generic.List<TelemetryEvent[]> unpersisted)
+        {
+            if (!persisted && tail != null && tail.Length > 0) unpersisted.Add(tail);
         }
 
         private void OnApplicationQuit()
@@ -485,7 +619,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] OnApplicationQuit() failed: {e}");
+                SdkLog.Error($"[Framedash] OnApplicationQuit() failed: {e}");
             }
         }
 
@@ -513,7 +647,7 @@ namespace Framedash
             }
             catch (Exception e)
             {
-                Debug.LogError($"[Framedash] OnDestroy() failed: {e}");
+                SdkLog.Error($"[Framedash] OnDestroy() failed: {e}");
             }
         }
     }

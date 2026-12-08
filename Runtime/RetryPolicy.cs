@@ -42,6 +42,16 @@ namespace Framedash
             return false;
         }
 
+        // A second TLS stack must not accept what the first refused; error text is the only signal Unity exposes.
+        public static bool ShouldUseDirectSocketFallback(long responseCode, string primaryError)
+        {
+            if (responseCode != 0) return false;
+            if (string.IsNullOrEmpty(primaryError)) return true;
+            return primaryError.IndexOf("SSL", StringComparison.OrdinalIgnoreCase) < 0
+                && primaryError.IndexOf("TLS", StringComparison.OrdinalIgnoreCase) < 0
+                && primaryError.IndexOf("cert", StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
         public float GetRetryDelaySeconds(int attempt)
         {
             if (attempt < 0) attempt = 0;

@@ -235,7 +235,7 @@ namespace Framedash
             // A FRESH list per heartbeat, deliberately not reused: the event pipeline
             // retains the metrics-list reference inside the ring buffer until the next
             // flush (EventBuffer holds the struct by value but the List by reference,
-            // released only in DequeueAll), and the number of heartbeats buffered
+            // released only when dequeued), and the number of heartbeats buffered
             // before a flush is bounded only by the batch/buffer size (the 100-event
             // and payload-size flush triggers, plus a caller-configurable flush
             // interval) and by the persist-failure re-enqueue path -- NOT by a small
