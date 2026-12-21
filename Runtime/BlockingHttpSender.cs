@@ -13,6 +13,7 @@ using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Threading;
 
 namespace Framedash
@@ -130,6 +131,8 @@ namespace Framedash
                             {
                                 ssl = new SslStream(stream, leaveInnerStreamOpen: false);
                                 ssl.AuthenticateAsClient(tlsHost);
+                                // Keep system protocol negotiation, including TLS 1.3, but never write a key over legacy TLS.
+                                if ((int)ssl.SslProtocol < (int)SslProtocols.Tls12) return 0;
                                 stream = ssl;
                             }
 
