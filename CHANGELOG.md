@@ -6,6 +6,15 @@ follows [Keep a Changelog](https://keepachangelog.com/) and
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-21
+
+### Security
+
+- `FlushBlocking` now sends the request only after negotiating TLS 1.2 or
+  later, as the direct-socket fallback already does. A connection that
+  negotiates an older protocol is closed before the API key is written and is
+  handled like any other transport failure.
+
 ## [0.1.10] - 2026-12-07
 
 ### Added
